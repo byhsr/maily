@@ -10069,6 +10069,23 @@ async fn migrate(db: &SqlitePool) -> std::result::Result<(), String> {
                     return Err(error.to_string());
                 }
             }
+            // A database that has a migration this build does not know was written by a
+            // newer build — or by a dev build sharing the same file. That migration cannot
+            // be un-applied, and the schema it produced is a superset of this build's.
+            // Refusing to open would lock the user out of their own data for no benefit, so
+            // it opens unchanged and says so in the log.
+            sqlx::migrate::MigrateError::VersionMissing(version) => {
+                log(
+                    db,
+                    "warn",
+                    "database_ahead",
+                    &format!(
+                        "database has migration {version}, which this build does not know; opening without migrating"
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
             _ => return Err(error.to_string()),
         }
     }
