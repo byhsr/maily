@@ -1345,12 +1345,17 @@ async fn import_sequence_campaign(
                     .map_err(err)?;
             match status.as_deref() {
                 None => return Err("That campaign no longer exists".into()),
-                Some("draft") => {}
+                // A paused campaign can take a corrected import: the copy for steps not yet
+                // sent is replaced and what has already gone out is untouched. An active one
+                // would race the sender, so it has to be paused first.
+                Some("draft") | Some("paused") => {}
                 Some(_) => {
-                    return Err("Only a draft campaign can take a personalized import".into())
+                    return Err("Pause the campaign before re-importing personalized emails".into())
                 }
             }
-            sqlx::query("UPDATE campaigns SET personalized=1,first_source_index=?,sequence_headers=?,subject=?,list_name=?,body='',updated_at=? WHERE id=?")
+            // An empty subject from the import leaves the campaign's existing one in place;
+            // otherwise a re-import would silently blank a running campaign's subject.
+            sqlx::query("UPDATE campaigns SET personalized=1,first_source_index=?,sequence_headers=?,subject=COALESCE(NULLIF(?, ''), subject),list_name=?,body='',updated_at=? WHERE id=?")
                 .bind(input.steps[0].source_index)
                 .bind(&sequence_headers)
                 .bind(&subject)
