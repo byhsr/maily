@@ -4,6 +4,7 @@ import {
   detectMapping,
   detectSequenceHeaders,
   mapRowsWith,
+  readSheet,
   sequenceStepProblems,
   validateSequenceRows,
 } from "./leadImport";
@@ -57,6 +58,25 @@ describe("email detection", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].email).toBe("a@b.com");
     expect(rows[0].custom_fields).toEqual({ "Work Email": "a@b.com", City: "Berlin" });
+  });
+});
+
+describe("sheet decoding", () => {
+  it("keeps curly quotes and accents from a UTF-8 CSV", async () => {
+    const csv = 'email,email_1\namy@example.com,"it’s more visible — Lucía"\n';
+    const file = new File([new TextEncoder().encode(csv)], "leads.csv", { type: "text/csv" });
+    const { records } = await readSheet(file);
+    expect(records[0].email_1).toBe("it’s more visible — Lucía");
+  });
+
+  it("falls back to Windows-1252 for a plain CSV export", async () => {
+    // `0x92` is a curly apostrophe in Windows-1252, but invalid on its own in UTF-8.
+    const head = new TextEncoder().encode('email,email_1\namy@example.com,"it');
+    const tail = new TextEncoder().encode('s"\n');
+    const bytes = new Uint8Array([...head, 0x92, ...tail]);
+    const file = new File([bytes], "leads.csv", { type: "text/csv" });
+    const { records } = await readSheet(file);
+    expect(records[0].email_1).toBe("it’s");
   });
 });
 

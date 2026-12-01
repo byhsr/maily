@@ -172,12 +172,28 @@ const FIELD_ALIASES: Record<Exclude<keyof LeadMapping, "email">, string[]> = {
   title: ["title", "jobtitle", "role", "position", "jobrole", "designation"],
 };
 
+/** CSV bytes as text: UTF-8 when they are valid UTF-8 (Excel's "CSV UTF-8"), else the
+ *  Windows-1252 a plain "CSV" export writes. A BOM is dropped by the UTF-8 decoder. */
+function decodeCsv(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder("windows-1252").decode(bytes);
+  }
+}
+
 /** The header row, so a mapping step can offer the sheet's own columns. */
 export async function readSheet(
   file: File
 ): Promise<{ headers: string[]; records: Record<string, unknown>[] }> {
   const raw = await file.arrayBuffer();
-  const book = XLSX.read(raw, { type: "array" });
+  // A spreadsheet is a zip/OLE binary; everything else is text. Handing SheetJS the raw
+  // bytes of a CSV made it guess Windows-1252, which turned “it’s” into “itâ€™s”. Decoding
+  // the text first — UTF-8, else Windows-1252 — keeps the quotes and accents intact.
+  const binary = /\.(xlsx|xls)$/i.test(file.name);
+  const book = binary
+    ? XLSX.read(raw, { type: "array" })
+    : XLSX.read(decodeCsv(new Uint8Array(raw)), { type: "string" });
   const first = book.Sheets[book.SheetNames[0]];
   const records = XLSX.utils.sheet_to_json<Record<string, unknown>>(first, { defval: "" });
   const headers = records.length ? Object.keys(records[0] as object) : [];
