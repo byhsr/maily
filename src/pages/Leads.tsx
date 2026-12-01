@@ -16,7 +16,7 @@ type LeadsProps = {
   leads: Lead[];
   open: (kind: string) => void;
   onEdit: (lead: Lead) => void;
-  reload: () => void;
+  reload: () => void | Promise<void>;
   tell: (message: string) => void;
   /** Open the campaign a personalized import just created. */
   onOpenCampaign?: (id: string) => void;
@@ -318,9 +318,11 @@ export function Leads({ leads, open, onEdit, reload, tell, onOpenCampaign }: Lea
               headers={pending.headers}
               records={pending.records}
               mapping={mapping}
-              onDone={(result) => {
+              onDone={async (result) => {
                 setPending(null);
-                reload();
+                // Let the campaign exist in the shared list before opening it, or the campaign
+                // page can open before it has anything to show.
+                await reload();
                 tell(
                   `${result.imported} leads imported into a personalized campaign${
                     result.skipped.length

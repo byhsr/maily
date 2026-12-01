@@ -1103,6 +1103,18 @@ export function Campaign({
     );
   });
 
+  /** A draft has no enrolments yet, so its Leads tab would be empty even after an import. Show
+   *  the chosen audience as Pending so the people it will write to are visible straight away. */
+  const draftAudience = status === "draft" && rows.length === 0 ? audience : [];
+  const previewAudience = draftAudience.filter((lead) => {
+    if (statusFilter !== "All" && statusFilter !== "Pending") return false;
+    if (!query.trim()) return true;
+    const needle = query.trim().toLowerCase();
+    return [lead.first_name, lead.email, lead.company].some((field) =>
+      (field ?? "").toLowerCase().includes(needle)
+    );
+  });
+
   /** The list tab's own reading of the same audience: narrowed by email and by what each lead
    *  is doing, then cut to one page. It asks a different question of the rows than the setup
    *  tab's search does, which is why it is a filter of its own rather than the same one. */
@@ -2135,7 +2147,39 @@ export function Campaign({
                   </span>
                 </div>
               ))}
-              {filtered.length === 0 && <p className="muted">No leads match that.</p>}
+              {filtered.length === 0 &&
+                (draftAudience.length > 0 ? (
+                  <>
+                    <p className="muted">
+                      Not launched yet — these {draftAudience.length} lead
+                      {draftAudience.length === 1 ? "" : "s"} will be enrolled when you launch.
+                    </p>
+                    {previewAudience.slice(0, 200).map((lead) => (
+                      <div className="leadrowline" key={lead.id}>
+                        <span />
+                        <span className="truncate">{lead.first_name || "—"}</span>
+                        <span className="truncate">{lead.email}</span>
+                        <span className="truncate">{lead.company || "—"}</span>
+                        <span>
+                          <span className="chipstatus pending">Pending</span>
+                        </span>
+                        <span>Email 1</span>
+                        <span>—</span>
+                        <span />
+                      </div>
+                    ))}
+                    {previewAudience.length > 200 && (
+                      <p className="muted">
+                        Showing the first 200 of {previewAudience.length}.
+                      </p>
+                    )}
+                    {previewAudience.length === 0 && (
+                      <p className="muted">No leads match that.</p>
+                    )}
+                  </>
+                ) : (
+                  <p className="muted">No leads match that.</p>
+                ))}
             </div>
           </section>
         </div>
@@ -2158,6 +2202,9 @@ export function Campaign({
                 seeded.current = "";
                 refreshAll();
                 loadLists();
+                // The audience is read from the shared leads list, so the import has to refresh
+                // that too or the campaign still sees the list as empty.
+                reload();
                 tell(
                   `${result.imported} personalized lead${result.imported === 1 ? "" : "s"} imported${
                     result.skipped.length
