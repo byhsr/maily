@@ -1,6 +1,6 @@
 [package]
 name = "maily"
-version = "0.1.6"
+version = "0.1.7"
 description = "Local-first AI outreach"
 edition = "2021"
 
