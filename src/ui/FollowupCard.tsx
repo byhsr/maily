@@ -40,6 +40,16 @@ type FollowupCardProps = {
   onRemove: () => void;
   /** A step something has already been sent to cannot change under the people who got it. */
   disabled?: boolean;
+  /** This step's body is written per lead in the CSV; here only its timing can change. */
+  personalized?: boolean;
+  /** The CSV columns a personalized campaign can draw a step's body from. */
+  sourceHeaders?: { source_index: number; header: string }[];
+  /** Which of those supplies this step's body; null means it is written here. */
+  sourceIndex?: number | null;
+  onSourceChange?: (sourceIndex: number | null) => void;
+  /** Templates this campaign can copy a follow-up from, when it is written here. */
+  templates?: { id: string; name: string }[];
+  onTemplate?: (templateId: string) => void;
   /** Supplied by both callers: the card is dragged and reports where it landed. */
   onDragStart?: () => void;
   onDrop?: () => void;
@@ -65,6 +75,12 @@ export function FollowupCard({
   onChange,
   onRemove,
   disabled,
+  personalized,
+  sourceHeaders,
+  sourceIndex,
+  onSourceChange,
+  templates,
+  onTemplate,
   onDragStart,
   onDrop,
 }: FollowupCardProps) {
@@ -158,18 +174,57 @@ export function FollowupCard({
         type="text"
         variables={variables ?? []}
         value={step.subject_override ?? ""}
-        disabled={disabled}
+        disabled={disabled || personalized}
         aria-label={`${label} subject`}
         placeholder="Subject — blank continues the first email's"
         onChange={(next) => onChange({ subject_override: next })}
       />
+
+      {sourceHeaders && sourceHeaders.length > 0 && (
+        <div className="fufdelay">
+          <Select
+            ghost
+            label={`Which CSV column writes ${label.toLowerCase()}`}
+            value={sourceIndex == null ? "" : String(sourceIndex)}
+            options={[
+              { value: "", label: "Write it here" },
+              ...sourceHeaders.map((header) => ({
+                value: String(header.source_index),
+                label: `From CSV: ${header.header}`,
+              })),
+            ]}
+            onChange={(value) => onSourceChange?.(value ? Number(value) : null)}
+          />
+        </div>
+      )}
+
+      {sourceIndex == null && templates && templates.length > 0 && (
+        <div className="fufdelay">
+          <Select
+            ghost
+            label={`Copy a template into ${label.toLowerCase()}`}
+            value=""
+            placeholder="Copy a template…"
+            options={templates.map((template) => ({ value: template.id, label: template.name }))}
+            onChange={(templateId) => {
+              if (templateId) onTemplate?.(templateId);
+            }}
+          />
+        </div>
+      )}
+
+      {personalized && (
+        <small className="tnote">
+          Written per lead in the CSV — open a lead in Follow-ups to change their copy.
+        </small>
+      )}
 
       <div className="varfield">
         <textarea
           ref={body}
           className="fuftext"
           value={step.body_md}
-          disabled={disabled}
+          disabled={disabled || personalized}
           aria-label={`${label} message`}
           placeholder="Write the follow-up in markdown... — type {{ for the variables"
           onChange={(event) => {
@@ -186,7 +241,7 @@ export function FollowupCard({
           target={body}
           value={step.body_md}
           onChange={(next) => onChange({ body_md: next })}
-          disabled={disabled}
+          disabled={disabled || personalized}
         />
         <Tooltip label={showPreview ? "Hide the preview" : "See it as the recipient will"}>
           <button

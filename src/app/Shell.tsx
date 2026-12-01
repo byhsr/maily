@@ -441,7 +441,7 @@ export function Shell() {
               tell={tell}
             />
           )}
-          {page === "Leads" && <Leads leads={leads} open={openNewLead} onEdit={openLead} reload={load} tell={tell} />}
+          {page === "Leads" && <Leads leads={leads} open={openNewLead} onEdit={openLead} reload={load} tell={tell} onOpenCampaign={openCampaignEditor} />}
           {/* Keyed by the workspace: switching remounts the Inbox against the new one. */}
           {page === "Inbox" && (
             <Inbox

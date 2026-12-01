@@ -12,18 +12,22 @@ import type {
   DashboardStats,
   Draft,
   DomainPosture,
+  EmailDraft,
   FollowupDraft,
   InboxMessage,
   InboxThread,
   KnowledgeEntry,
   Lead,
   LeadList,
+  LeadSchedule,
   LlmModel,
   MessageVariables,
   OllamaModel,
   PostmasterReport,
   ScheduledItem,
   SentMessage,
+  SequenceImportInput,
+  SequenceImportResult,
   StopRules,
   StatsPoint,
   Template,
@@ -61,11 +65,43 @@ export type CampaignStepInput = {
   body_text?: string | null;
   delay_minutes?: number | null;
   send_date?: string | null;
+  /** Whether this follow-up is written per lead by an agent rather than sent as-is. */
+  ai_draft?: boolean | null;
+  /** The CSV column this step's per-lead copy comes from; null for a shared step. */
+  source_index?: number | null;
 };
 /** Replaces a campaign's follow-up sequence. The first touch — step 0 — belongs to the
  *  campaign itself and is saved with `saveCampaign`. */
 export const saveSteps = (campaignId: string, steps: CampaignStepInput[]) =>
   api<void>("save_steps", { campaignId, steps });
+
+/** Turns a sheet of per-lead written emails (`email_1`, `email_2`…) into a draft campaign, or
+ *  feeds one that is already open. Returns the campaign id and the rows that were left out. */
+export const importSequence = (input: SequenceImportInput) =>
+  api<SequenceImportResult>("import_sequence_campaign", { input });
+
+/** One lead's first email and follow-ups, with the copy each step will actually send. */
+export const leadSchedule = (campaignId: string, leadId: string) =>
+  api<LeadSchedule>("lead_schedule", { campaignId, leadId });
+
+/** Replaces one lead's pending copy of one personalized step. The rendered pair travels with
+ *  the markdown so the sender still has exactly one version of the message. */
+export const updateLeadStepCopy = (
+  campaignId: string,
+  leadId: string,
+  position: number,
+  bodyMd: string,
+  bodyHtml: string,
+  bodyText: string
+) =>
+  api<void>("update_lead_step_copy", {
+    campaignId,
+    leadId,
+    position,
+    bodyMd,
+    bodyHtml,
+    bodyText,
+  });
 /** Saves one reusable message. A campaign copies it when it picks it, so editing this
  *  later never changes a campaign already built from it. */
 export const saveTemplate = (input: Record<string, unknown>) =>
@@ -276,3 +312,21 @@ export const saveAgent = (input: Record<string, unknown>) => api<string>("save_a
 export const deleteAgent = (id: string) => api<void>("delete_agent", { id });
 export const listAgentRuns = (limit = 50) => api<AgentRun[]>("list_agent_runs", { limit });
 export const analyzeStyle = () => api<string>("analyze_style");
+
+/** Writes per-lead drafts for a campaign's AI steps through the drafter/follow-up agents.
+ *  Every draft is a proposal for review; nothing sends. Returns how many were queued. */
+export const generateDrafts = (campaignId: string, step?: number) =>
+  api<number>("generate_drafts", { campaignId, step: step ?? null });
+/** A campaign's agent-written drafts, step order. `stateFilter` narrows to one state. */
+export const listEmailDrafts = (campaignId: string, stateFilter?: string) =>
+  api<EmailDraft[]>("list_email_drafts", { campaignId, stateFilter: stateFilter ?? null });
+export const approveEmailDraft = (id: string) => api<void>("approve_email_draft", { id });
+export const rejectEmailDraft = (id: string) => api<void>("reject_email_draft", { id });
+/** A human correction to a proposal, before it is approved. */
+export const updateEmailDraft = (input: { id: string; subject: string | null; body: string | null }) =>
+  api<void>("update_email_draft", { input });
+
+/** The send history agents read: recent sends across the workspace, and, when a lead is given,
+ *  that lead's own messages and replies. The same block is added to every agent run. */
+export const sendHistory = (leadId?: string | null) =>
+  api<string>("send_history", { leadId: leadId ?? null });

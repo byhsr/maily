@@ -12,10 +12,12 @@ import {
   Pause,
   Play,
   Plus,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  approveEmailDraft,
   campaignDetail,
   campaignFollowupSendNow,
   campaignFollowups,
@@ -23,12 +25,16 @@ import {
   deleteCampaign,
   duplicateCampaign,
   exportCampaignCsv,
+  generateDrafts,
   launchCampaign,
   listAccounts,
+  listEmailDrafts,
   listLeadLists,
   pauseCampaign,
+  rejectEmailDraft,
   saveCampaign,
   saveSteps,
+  updateEmailDraft,
 } from "../lib/api";
 import { previewEmailMarkdown, renderEmailTemplate } from "../lib/email";
 import {
@@ -40,6 +46,7 @@ import {
   leadStatus,
   noFollowupsText,
   progressText,
+  projectedSendTimes,
   sendBlockedReason,
   stepFilters,
   stepLabel,
@@ -48,7 +55,7 @@ import {
   type LeadStatus,
   type QueuePace,
 } from "../lib/followups";
-import { detectMapping, importMapped, readSheet, type LeadMapping } from "../lib/leadImport";
+import { detectMapping, detectSequenceHeaders, importMapped, readSheet, type LeadMapping } from "../lib/leadImport";
 import { missingVariables, sendEstimate } from "../lib/logic";
 import { inZone, ZONES, zonedInstant, zoneLabel } from "../lib/timezones";
 import type {
@@ -59,6 +66,7 @@ import type {
   CampaignFollowups,
   CampaignLeadRow,
   CampaignMetrics,
+  EmailDraft,
   Lead,
   LeadList,
   StopRules,
@@ -68,12 +76,15 @@ import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { CampaignActivity } from "../ui/CampaignActivity";
 import { CampaignAnalytics } from "../ui/CampaignAnalytics";
+import { Card } from "../ui/Card";
 import { Checkbox } from "../ui/Checkbox";
 import { Confirm } from "../ui/Confirm";
 import { FilterChip } from "../ui/FilterChip";
 import { FollowupCard } from "../ui/FollowupCard";
 import { FormatToolbar } from "../ui/FormatToolbar";
 import { Input } from "../ui/Input";
+import { LeadScheduleEditor } from "../ui/LeadScheduleEditor";
+import { SequenceImport } from "../ui/SequenceImport";
 import { OverflowMenu } from "../ui/OverflowMenu";
 import { PageHeader } from "../ui/PageHeader";
 import { Pager } from "../ui/Pager";
@@ -99,13 +110,14 @@ type CampaignProps = {
   onOpenThread: (messageId: string) => void;
 };
 
-const TABS = ["sequence", "sending", "leads"] as const;
+const TABS = ["sequence", "sending", "leads", "drafts"] as const;
 type Tab = (typeof TABS)[number];
 
 const TAB_LABEL: Record<Tab, string> = {
   sequence: "Sequence",
   sending: "Sending",
   leads: "Leads",
+  drafts: "Drafts",
 };
 
 /** The two panes the sequence editor switches between, the way the composer switches
@@ -129,10 +141,90 @@ type DraftStep = {
   delay_minutes: number;
   /** Carried through untouched: the card edits the wait, not a fixed date. */
   send_date: string | null;
+  /** Whether an agent writes this step per lead rather than the copy being sent as written. */
+  ai_draft: boolean;
+  /** The CSV column a personalized step's per-lead copy comes from; null for a shared step. */
+  source_index: number | null;
 };
 
+/** One agent-written email, edited and approved in place. Local state so an autosave reload
+ *  cannot clobber a correction mid-typing; the row reseeds only when the draft itself changes. */
+function DraftCard({
+  draft,
+  step,
+  onSave,
+  onApprove,
+  onReject,
+}: {
+  draft: EmailDraft;
+  step: string;
+  onSave: (id: string, subject: string, body: string) => Promise<void>;
+  onApprove: (id: string, subject: string, body: string) => Promise<void>;
+  onReject: (id: string) => Promise<void>;
+}) {
+  const [subject, setSubject] = useState(draft.subject);
+  const [body, setBody] = useState(draft.body);
+  const [busy, setBusy] = useState("");
+  useEffect(() => {
+    setSubject(draft.subject);
+    setBody(draft.body);
+  }, [draft.id, draft.updated_at, draft.subject, draft.body]);
+  const dirty = subject !== draft.subject || body !== draft.body;
+  const who = draft.first_name?.trim() || draft.email || "this lead";
+
+  const run = async (label: string, action: () => Promise<void>) => {
+    setBusy(label);
+    try {
+      await action();
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return (
+    <article className="draftcard">
+      <header className="drafthead">
+        <span className="draftwho">
+          <b>{who}</b>
+          {draft.company?.trim() ? <small>{draft.company}</small> : null}
+        </span>
+        <Badge>{step}</Badge>
+      </header>
+      <label className="draftfield">
+        <span>Subject</span>
+        <Input
+          value={subject}
+          onChange={(event) => setSubject(event.target.value)}
+          onBlur={() => dirty && onSave(draft.id, subject, body)}
+        />
+      </label>
+      <label className="draftfield">
+        <span>Body</span>
+        <textarea
+          className="draftbody"
+          value={body}
+          onChange={(event) => setBody(event.target.value)}
+          onBlur={() => dirty && onSave(draft.id, subject, body)}
+        />
+      </label>
+      {draft.rationale?.trim() ? <p className="draftwhy">{draft.rationale}</p> : null}
+      <div className="draftactions">
+        <Button variant="ink" type="button" disabled={!!busy} onClick={() => run("approve", () => onApprove(draft.id, subject, body))}>
+          <Check size={15} />
+          {busy === "approve" ? "Approving…" : "Approve"}
+        </Button>
+        <Button variant="ghost" type="button" disabled={!!busy} onClick={() => run("reject", () => onReject(draft.id))}>
+          {busy === "reject" ? "Rejecting…" : "Reject"}
+        </Button>
+      </div>
+    </article>
+  );
+}
+
 const DAY_MINUTES = 1440;
-const MAX_FOLLOWUPS = 5;
+/** A ceiling for the editor's add button. An imported sheet can carry more steps than this;
+ *  the cap only stops hand-adding an unbounded sequence, it never truncates an import. */
+const MAX_FOLLOWUPS = 20;
 const MAX_SUBJECTS = 5;
 const STOP_DEFAULTS: StopRules = { reply: true, bounce: true, ooo: true };
 
@@ -272,6 +364,10 @@ export function Campaign({
   const [schedDate, setSchedDate] = useState("");
   const [schedTime, setSchedTime] = useState("09:00");
   const [schedZone, setSchedZone] = useState(campaign.timezone || "");
+  /** Whether an agent writes the first touch per lead rather than sending the copy above. */
+  const [aiWrite, setAiWrite] = useState(campaign.ai_write ?? false);
+  /** Which CSV column writes the first email of a personalized campaign (`email_1` is 1). */
+  const [firstSourceIndex, setFirstSourceIndex] = useState(campaign.first_source_index ?? 1);
   /** The machine's own zone is offered first when it is not already in the list, so the
    *  default schedule is the one the person reading it is thinking in. */
   const zoneOptions = useMemo(() => {
@@ -298,6 +394,10 @@ export function Campaign({
   } | null>(null);
   const [mapping, setMapping] = useState<LeadMapping>({});
   const [mappingOpen, setMappingOpen] = useState(false);
+  // A sheet with email_1, email_2… imports per-lead written emails, not just addresses.
+  const sequence = pending ? detectSequenceHeaders(pending.headers) : [];
+  /** The lead whose personalized schedule is open in the editor, if any. */
+  const [scheduleLead, setScheduleLead] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [query, setQuery] = useState("");
@@ -321,23 +421,53 @@ export function Campaign({
   const [listPage, setListPage] = useState(0);
   /** The clock the panel reads its times against, so "in 4h" is not frozen at mount. */
   const [clock, setClock] = useState(() => Date.now());
+  /** The agent-written drafts staged for this campaign, and the filter over them. */
+  const [drafts, setDrafts] = useState<EmailDraft[]>([]);
+  const [draftFilter, setDraftFilter] = useState<"pending" | "all">("pending");
+  const [draftsBusy, setDraftsBusy] = useState(false);
 
   /** What the campaign's own pace means for the queue, worked out once for every row. A campaign
    *  sends one email at a time, so a row whose moment has passed while the send in front of it is
    *  still being spaced out is waiting its turn rather than late — and a row on a campaign that
    *  is not running at all is held, which is the campaign's doing, not the row's. */
-  const lastSend = campaign.last_sent_at ? Date.parse(campaign.last_sent_at) : Number.NaN;
+  const lastSentAt = detail?.campaign.last_sent_at ?? campaign.last_sent_at;
+  const lastSend = lastSentAt ? Date.parse(lastSentAt) : Number.NaN;
+  const intervalMinutes = detail?.campaign.interval_minutes ?? campaign.interval_minutes;
+  const startsAt = detail?.campaign.scheduled_at ?? campaign.scheduled_at;
+  const liveStatus = detail?.campaign.status ?? campaign.status;
   const pace: QueuePace = {
     // Throttled is the scheduler's own flag for "waiting on capacity", and it keeps looking at
     // the campaign, so a row on one is waiting its turn like any other. Paused is the state a
     // person chose, and that is what holds a queue.
-    running: campaign.status === "active" || campaign.status === "throttled",
-    heldWhy: heldWhy(campaign.status),
+    running: liveStatus === "active" || liveStatus === "throttled",
+    heldWhy: heldWhy(liveStatus),
     slotAt: Number.isFinite(lastSend)
-      ? lastSend + (campaign.interval_minutes || 0) * 60_000
+      ? lastSend + (intervalMinutes || 0) * 60_000
       : null,
     nextId: followups?.next?.lead_id ?? null,
   };
+
+  /** The instant each waiting row will actually be sent, rather than the due time the campaign
+   *  stored when it launched. The queue is paced, so the two are not the same. */
+  const projected = useMemo(
+    () =>
+      projectedSendTimes(followups?.rows ?? [], {
+        now: clock,
+        intervalMinutes,
+        lastSentAt,
+        startsAt,
+      }),
+    [followups, clock, intervalMinutes, lastSentAt, startsAt]
+  );
+  /** The same instant as the ISO string the display helpers take. */
+  const projectedIso = (leadId: string) => {
+    const at = projected.get(leadId);
+    return at ? new Date(at).toISOString() : null;
+  };
+  /** The moment a row will really go out: the paced slot while the campaign is sending, the
+   *  stored due time when it is held (the projection is a "if it resumed now" answer). */
+  const shownAt = (leadId: string, stored?: string | null) =>
+    (pace.running ? projectedIso(leadId) : null) ?? stored;
 
   /** The line the sequence reads as "email 1's subject": the first that was actually
    *  written, so an empty first slot with a filled second still reads as having one. */
@@ -368,6 +498,15 @@ export function Campaign({
   const refreshFollowups = useCallback(async () => {
     try {
       setFollowups(await campaignFollowups(campaign.id));
+    } catch (e) {
+      tell(String(e));
+    }
+  }, [campaign.id]);
+
+  /** The review queue's own read, kept apart so a poll never touches the campaign's numbers. */
+  const refreshDrafts = useCallback(async () => {
+    try {
+      setDrafts(await listEmailDrafts(campaign.id));
     } catch (e) {
       tell(String(e));
     }
@@ -409,10 +548,9 @@ export function Campaign({
   // The relative times are read against this clock — "in 3h 12m" in the queue, "17m ago" in the
   // feed — so it has to move on its own while any of them is on screen.
   useEffect(() => {
-    if (!ANALYTICS_TABS.includes((wantedTab ?? DEFAULT_VIEW) as AnalyticsTab)) return;
     const timer = window.setInterval(() => setClock(Date.now()), 30_000);
     return () => window.clearInterval(timer);
-  }, [wantedTab]);
+  }, []);
 
   // Seed the editors once per campaign: the live refresh must not clobber in-flight edits.
   useEffect(() => {
@@ -426,12 +564,18 @@ export function Campaign({
         body: step.body ?? "",
         delay_minutes: step.delay_minutes,
         send_date: step.send_date ?? null,
+        ai_draft: step.ai_draft ?? false,
+        source_index: step.source_index ?? null,
       }))
     );
     setSubjects(
       detail.subjects && detail.subjects.length ? detail.subjects : [detail.campaign.subject ?? ""]
     );
     setBody(detail.campaign.body ?? "");
+    setAiWrite(detail.campaign.ai_write ?? false);
+    setFirstSourceIndex(
+      detail.campaign.personalized ? (detail.campaign.first_source_index ?? 1) : 0
+    );
     setStopRules(detail.stop_rules ?? STOP_DEFAULTS);
     setCapText(detail.campaign.daily_cap ? String(detail.campaign.daily_cap) : "");
     setScheduledAt(detail.campaign.scheduled_at ?? null);
@@ -457,8 +601,10 @@ export function Campaign({
       // resolved, so the sender compares against an instant and needs no timezone database.
       scheduled_at: scheduledAt,
       timezone: scheduledAt ? schedZone : null,
+      ai_write: aiWrite,
+      first_source_index: firstSourceIndex,
     }),
-    [campaign.id, name, templateId, subjects, body, listName, interval, accountId, stopRules, capText, scheduledAt, schedZone]
+    [campaign.id, name, templateId, subjects, body, listName, interval, accountId, stopRules, capText, scheduledAt, schedZone, aiWrite, firstSourceIndex]
   );
 
   const persist = useCallback(
@@ -479,6 +625,8 @@ export function Campaign({
             body_text: step.body.trim() ? rendered.text : null,
             delay_minutes: Math.max(0, Math.round(step.delay_minutes)),
             send_date: step.send_date,
+            ai_draft: step.ai_draft,
+            source_index: step.source_index,
           };
         })
       );
@@ -509,7 +657,7 @@ export function Campaign({
   const addStep = () => {
     setSteps((current) => [
       ...current,
-      { template_id: "", subject: "", body: "", delay_minutes: 3 * DAY_MINUTES, send_date: null },
+      { template_id: "", subject: "", body: "", delay_minutes: 3 * DAY_MINUTES, send_date: null, ai_draft: false, source_index: null },
     ]);
     setSeqTab("followups");
   };
@@ -538,6 +686,54 @@ export function Campaign({
     }
   };
 
+  /** Ask the drafter agents to write this campaign's flagged steps, one draft per lead. */
+  const writeDrafts = async () => {
+    setDraftsBusy(true);
+    try {
+      const queued = await generateDrafts(campaign.id);
+      tell(
+        queued
+          ? `Writing ${queued} draft${queued === 1 ? "" : "s"} — they appear here as the models answer`
+          : "Every waiting lead already has a draft on its step"
+      );
+      await refreshDrafts();
+    } catch (e) {
+      tell(String(e));
+    } finally {
+      setDraftsBusy(false);
+    }
+  };
+
+  const saveDraft = async (id: string, subject: string, body: string) => {
+    try {
+      await updateEmailDraft({ id, subject, body });
+      await refreshDrafts();
+    } catch (e) {
+      tell(String(e));
+    }
+  };
+
+  /** A correction saved, then the proposal approved: what sends is what the reader sees. */
+  const approveDraft = async (id: string, subject: string, body: string) => {
+    try {
+      await updateEmailDraft({ id, subject, body });
+      await approveEmailDraft(id);
+      tell("Approved — the sender will use this copy");
+      await refreshDrafts();
+    } catch (e) {
+      tell(String(e));
+    }
+  };
+
+  const rejectDraft = async (id: string) => {
+    try {
+      await rejectEmailDraft(id);
+      await refreshDrafts();
+    } catch (e) {
+      tell(String(e));
+    }
+  };
+
   // ---- The launch checklist, which is also what disables Launch ----------------------
 
   const audience = useMemo(
@@ -557,6 +753,23 @@ export function Campaign({
     }
     return [...keys].sort((one, two) => one.localeCompare(two));
   }, [audience]);
+
+  /** The CSV columns a personalized step can draw its body from. New imports carry the real
+   *  header names; an older one falls back to `email_N` for the indexes its steps use. */
+  const sequenceHeaders = useMemo(() => {
+    const stored = detail?.campaign.sequence_headers ?? [];
+    if (stored.length) return stored;
+    const indexes = new Set<number>();
+    if (detail?.campaign.personalized) {
+      indexes.add(detail.campaign.first_source_index ?? 1);
+    }
+    for (const step of steps) {
+      if (step.source_index !== null) indexes.add(step.source_index);
+    }
+    return [...indexes]
+      .sort((one, two) => one - two)
+      .map((index) => ({ source_index: index, header: `email_${index}` }));
+  }, [detail, steps]);
 
   // `{{` opens the picker as it is typed, from the audience's own variables.
   const firstSuggest = useVariableSuggest(audienceVariables, setBody);
@@ -603,6 +816,9 @@ export function Campaign({
     return [...asked].filter((key) => lacking(key) > 0);
   }, [subjects, body, steps, lacking]);
 
+  /** Emails written per lead from the CSV; the shared body fields do not apply to them. */
+  const personalized = !!detail?.campaign.personalized;
+
   const checks = [
     {
       id: "audience",
@@ -615,12 +831,14 @@ export function Campaign({
         subjects.length > 1
           ? `Email 1 has ${subjects.length} subject lines, tested against each other`
           : "Email 1 has a subject and a message",
-      ok: subjects.some((line) => line.trim()) && !!body.trim(),
+      ok:
+        subjects.some((line) => line.trim()) &&
+        (personalized && firstSourceIndex > 0 ? true : !!body.trim()),
     },
     {
       id: "steps",
       label: steps.length ? `All ${steps.length} follow-up${steps.length === 1 ? "" : "s"} have a message` : "No follow-ups (optional)",
-      ok: steps.every((step) => step.body.trim().length > 0),
+      ok: steps.every((step) => step.source_index !== null || step.body.trim().length > 0),
     },
     { id: "account", label: "A sending account is connected", ok: accounts.length > 0 },
     {
@@ -769,8 +987,9 @@ export function Campaign({
       setPending({ file: file.name, headers, records });
       const found = detectMapping(headers);
       setMapping(found);
-      // Without an email column nothing can be addressed, so go straight to the mapping.
-      setMappingOpen(!found.email);
+      // Without an email column nothing can be addressed, and a sequence sheet has a panel of
+      // its own, so either one goes straight to its dialog.
+      setMappingOpen(!found.email || detectSequenceHeaders(headers).length > 0);
     } catch (e) {
       tell(String(e));
     } finally {
@@ -821,10 +1040,17 @@ export function Campaign({
    *  still queued and leaves the ones already sent with what they got. A finished campaign
    *  has nothing left for it to change. */
   const firstLocked = status === "done";
-  const nextDue = rows
-    .map((row) => row.next_due_at)
-    .filter((at): at is string => !!at)
-    .sort()[0];
+  // The soonest send the queue will actually make, not the earliest due time: a launch stamps
+  // every step-0 row with the same instant, and the pace spaces them out after it.
+  const nextDueAt = pace.running
+    ? [...projected.values()].sort((one, two) => one - two)[0]
+    : undefined;
+  const nextDue = nextDueAt
+    ? new Date(nextDueAt).toISOString()
+    : rows
+        .map((row) => row.next_due_at)
+        .filter((at): at is string => !!at)
+        .sort()[0];
 
   /** The panel's rows as the filters leave them: every step, or just one, and the settled rows
    *  only when they are asked for. The order is the backend's, which is the scheduler's. */
@@ -847,6 +1073,15 @@ export function Campaign({
   useEffect(() => {
     writeTabToUrl(view);
   }, [view]);
+
+  // The review queue reads itself while it is open: a draft generated a moment ago is written
+  // by a background run, so the queue has to keep looking for it.
+  useEffect(() => {
+    if (view !== "drafts") return;
+    refreshDrafts();
+    const timer = window.setInterval(refreshDrafts, 4000);
+    return () => window.clearInterval(timer);
+  }, [view, refreshDrafts]);
 
   const goTab = (next: string) => {
     setView(next);
@@ -956,7 +1191,7 @@ export function Campaign({
         ) : (
           <p className="muted">
             {STATUS_LABEL[status] ?? status}
-            {nextDue ? ` · next send in ${away(nextDue)}` : ""}
+            {pace.running && nextDue ? ` · next send in ${away(nextDue)}` : ""}
           </p>
         )}
       </section>
@@ -1105,6 +1340,21 @@ export function Campaign({
                   <p className="seqhint">
                     The email every lead gets first. Follow-ups answer it in the same thread.
                   </p>
+                  <label className="aitoggle">
+                    <Checkbox
+                      checked={aiWrite}
+                      onChange={setAiWrite}
+                      label="Write each email with an agent"
+                    />
+                    <span>
+                      <b>Write each email with an agent</b>
+                      <small>
+                        Drafts this lead's first touch in your voice from the copy above and your
+                        knowledge. Approve it under Drafts before it can send.
+                      </small>
+                    </span>
+                  </label>
+                  {!(personalized && firstSourceIndex > 0) && (
                   <div className="seqfield">
                     <span className="seqlabel">Template</span>
                         <Select
@@ -1127,6 +1377,7 @@ export function Campaign({
                           }}
                         />
                   </div>
+                  )}
                   <div className="seqfield">
                     <span className="seqlabel">Subject</span>
                         <div className="subjectlines">
@@ -1178,12 +1429,36 @@ export function Campaign({
                   </div>
                   <div className="seqfield">
                     <span className="seqlabel">Message</span>
+                    {personalized && (
+                      <Select
+                        className="wide"
+                        label="Where the first email comes from"
+                        value={String(firstSourceIndex)}
+                        options={[
+                          { value: "0", label: "Write it here (or copy a template)" },
+                          ...sequenceHeaders.map((header) => ({
+                            value: String(header.source_index),
+                            label: `From CSV: ${header.header}`,
+                          })),
+                        ]}
+                        onChange={(value) => setFirstSourceIndex(Number(value) || 0)}
+                      />
+                    )}
+                    {personalized && firstSourceIndex > 0 ? (
+                      <small className="tnote">
+                        Each lead's own first email, taken from{" "}
+                        {sequenceHeaders.find((header) => header.source_index === firstSourceIndex)
+                          ?.header ?? `email_${firstSourceIndex}`}. Open a lead in Follow-ups to
+                        change their copy.
+                      </small>
+                    ) : (
+                      <>
                         <div className="varfield">
                           <textarea
                             ref={firstBody}
                             className="seqbody"
                             value={body}
-                            disabled={firstLocked}
+                            disabled={firstLocked || !!detail?.campaign.personalized}
                             aria-label="Email 1 message"
                             placeholder={"Hi {{first_name|there}},\n\nI noticed {{company}}… — type {{ for the variables"}
                             onChange={(event) => {
@@ -1198,7 +1473,7 @@ export function Campaign({
                           />
                         </div>
                         <div className="seqtools">
-                          <FormatToolbar target={firstBody} value={body} onChange={setBody} disabled={firstLocked} />
+                          <FormatToolbar target={firstBody} value={body} onChange={setBody} disabled={firstLocked || !!detail?.campaign.personalized} />
                           <Tooltip label={firstPreview ? "Hide the preview" : "See it as one lead will read it"}>
                             <button
                               type="button"
@@ -1224,6 +1499,8 @@ export function Campaign({
                             queued gets this version.
                           </small>
                         )}
+                      </>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -1266,6 +1543,17 @@ export function Campaign({
                             variables={audienceVariables}
                             sent={stepSent}
                             disabled={stepLocked}
+                            personalized={step.source_index !== null}
+                            sourceHeaders={personalized ? sequenceHeaders : undefined}
+                            sourceIndex={step.source_index}
+                            onSourceChange={(source) => patchStep(index, { source_index: source })}
+                            templates={templates}
+                            onTemplate={(templateId) => {
+                              const chosen = templates.find((template) => template.id === templateId);
+                              if (chosen) {
+                                patchStep(index, { body: chosen.body, source_index: null });
+                              }
+                            }}
                             onChange={(patch) =>
                               patchStep(index, {
                                 ...(patch.body_md !== undefined ? { body: patch.body_md } : {}),
@@ -1283,6 +1571,17 @@ export function Campaign({
                               dragFrom.current = null;
                             }}
                           />
+                          <label className="aitoggle stepai">
+                            <Checkbox
+                              checked={step.ai_draft}
+                              onChange={(on) => patchStep(index, { ai_draft: on })}
+                              label={`Write follow-up ${index + 1} with an agent`}
+                            />
+                            <span>
+                              <b>Write with an agent</b>
+                              <small>Approved under Drafts before it can send.</small>
+                            </span>
+                          </label>
                         </div>
                       );
                     })}
@@ -1335,6 +1634,61 @@ export function Campaign({
           {setupAside}
         </div>
       )}
+
+      {!analytics &&
+        tab === "drafts" &&
+        (() => {
+          const waiting = drafts.filter((draft) => draft.state === "proposed");
+          const shown = draftFilter === "pending" ? waiting : drafts;
+          return (
+            <section className="sectioncard">
+              <header>
+                <h2>Drafts</h2>
+                <p>Agent-written emails, one per lead. Nothing sends until you approve it.</p>
+              </header>
+              <div className="draftbar">
+                <div className="chips">
+                  <FilterChip
+                    label={`Waiting ${waiting.length}`}
+                    active={draftFilter === "pending"}
+                    onClick={() => setDraftFilter("pending")}
+                  />
+                  <FilterChip
+                    label={`All ${drafts.length}`}
+                    active={draftFilter === "all"}
+                    onClick={() => setDraftFilter("all")}
+                  />
+                </div>
+                <Button variant="secondary" type="button" onClick={writeDrafts} disabled={draftsBusy}>
+                  <Sparkles />
+                  {draftsBusy ? "Writing…" : "Write with AI"}
+                </Button>
+              </div>
+              {shown.length ? (
+                <div className="draftlist">
+                  {shown.map((draft) => (
+                    <DraftCard
+                      key={draft.id}
+                      draft={draft}
+                      step={stepLabel(draft.step_position)}
+                      onSave={saveDraft}
+                      onApprove={approveDraft}
+                      onReject={rejectDraft}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <Card className="emptycard">
+                  <p className="muted">
+                    {drafts.length
+                      ? "Nothing matches this filter."
+                      : "No drafts yet. Turn on “Write each email with an agent” in the sequence, then Write with AI."}
+                  </p>
+                </Card>
+              )}
+            </section>
+          );
+        })()}
 
       {!analytics && tab === "sending" && (
         <div className="setupcols">
@@ -1458,8 +1812,22 @@ export function Campaign({
                 {followups?.next ? (
                   <p>
                     Next: <b>{stepLabel(followups.next.step_position)}</b> →{" "}
-                    <b>{followups.next.email}</b> · <b>{whenAt(followups.next.scheduled_at)}</b>{" "}
-                    <span className="muted">({dueText(followups.next, clock, pace)})</span>
+                    <b>{followups.next.email}</b> ·{" "}
+                    <b>
+                      {whenAt(shownAt(followups.next.lead_id, followups.next.scheduled_at))}
+                    </b>{" "}
+                    <span className="muted">
+                      (
+                      {dueText(
+                        followups.next,
+                        clock,
+                        pace,
+                        pace.running
+                          ? (projected.get(followups.next.lead_id) ?? null)
+                          : null
+                      )}
+                      )
+                    </span>
                   </p>
                 ) : (
                   <p className="muted">Nothing scheduled.</p>
@@ -1517,14 +1885,31 @@ export function Campaign({
                         at the other end. */}
                     <span className="truncate">{row.subject || "—"}</span>
                     <span className="followdue">
-                      {whenAt(row.scheduled_at)}
-                      <small>{dueText(row, clock, pace)}</small>
+                      {whenAt(shownAt(row.lead_id, row.scheduled_at))}
+                      <small>
+                        {dueText(
+                          row,
+                          clock,
+                          pace,
+                          pace.running ? (projected.get(row.lead_id) ?? null) : null
+                        )}
+                      </small>
                     </span>
                     <span className="followstate">
                       <span className={`chipstatus ${state.toLowerCase()}`}>{state}</span>
                       {error && <small className="followerror">{error}</small>}
                     </span>
                     <span className="followactions">
+                      {personalized && canSend(row) && (
+                        <Button
+                          variant="ghost"
+                          type="button"
+                          disabled={!!busy}
+                          onClick={() => setScheduleLead(row.lead_id)}
+                        >
+                          Edit
+                        </Button>
+                      )}
                       {canSend(row) && (
                         <>
                           <Tooltip
@@ -1602,6 +1987,7 @@ export function Campaign({
               </div>
               {listRows.map((row) => {
                 const state = leadStatus(row, bounced);
+                const nextAt = shownAt(row.lead_id, row.next_due_at);
                 return (
                   <div className="leadrowline" key={row.lead_id}>
                     <span className="truncate">{row.email}</span>
@@ -1614,10 +2000,10 @@ export function Campaign({
                     </span>
                     <span className="truncate">{whenAt(row.sent_at)}</span>
                     <span className="truncate">
-                      {row.next_due_at ? (
+                      {nextAt ? (
                         <>
-                          {whenAt(row.next_due_at)}
-                          <small className="muted">{away(row.next_due_at)}</small>
+                          {whenAt(nextAt)}
+                          <small className="muted">{away(nextAt)}</small>
                         </>
                       ) : (
                         "—"
@@ -1720,7 +2106,12 @@ export function Campaign({
                           ? "Email 1"
                           : `Follow-up ${(row.sent_steps ?? 1) - 1}`}
                   </span>
-                  <span>{row.next_due_at ? `in ${away(row.next_due_at)}` : "—"}</span>
+                  <span>
+                    {(() => {
+                      const at = shownAt(row.lead_id, row.next_due_at);
+                      return at ? `in ${away(at)}` : "—";
+                    })()}
+                  </span>
                   <span>
                     <OverflowMenu
                       label={`Actions for ${row.email}`}
@@ -1752,6 +2143,37 @@ export function Campaign({
 
       {mappingOpen && pending && (
         <div className="confirm" onMouseDown={() => setMappingOpen(false)}>
+          {sequence.length > 0 ? (
+            <SequenceImport
+              file={pending.file}
+              headers={pending.headers}
+              records={pending.records}
+              mapping={mapping}
+              campaignId={campaign.id}
+              onDone={(result) => {
+                setMappingOpen(false);
+                setPending(null);
+                setListName(result.list_name);
+                // The editors seed once per campaign; the new sequence is a new seed.
+                seeded.current = "";
+                refreshAll();
+                loadLists();
+                tell(
+                  `${result.imported} personalized lead${result.imported === 1 ? "" : "s"} imported${
+                    result.skipped.length
+                      ? `; ${result.skipped.length} row${result.skipped.length === 1 ? "" : "s"} skipped`
+                      : ""
+                  }${
+                    result.skipped_steps.length
+                      ? `; ${result.skipped_steps.length} empty step${result.skipped_steps.length === 1 ? "" : "s"} skipped`
+                      : ""
+                  }.`
+                );
+              }}
+              onCancel={() => setMappingOpen(false)}
+              tell={tell}
+            />
+          ) : (
           <div className="confirm-card mapcard" onMouseDown={(event) => event.stopPropagation()}>
             <h3>Map columns</h3>
             <p>
@@ -1798,7 +2220,18 @@ export function Campaign({
               </button>
             </div>
           </div>
+          )}
         </div>
+      )}
+
+      {scheduleLead && (
+        <LeadScheduleEditor
+          campaignId={campaign.id}
+          leadId={scheduleLead}
+          onClose={() => setScheduleLead(null)}
+          onSaved={() => refreshAll()}
+          tell={tell}
+        />
       )}
 
       {launching && (

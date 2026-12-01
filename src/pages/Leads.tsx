@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { ChevronRight, Plus, Trash2 } from "lucide-react";
 import { deleteLead, deleteLeadList } from "../lib/api";
-import { detectMapping, importMapped, readSheet, type LeadMapping } from "../lib/leadImport";
+import { detectMapping, detectSequenceHeaders, importMapped, readSheet, type LeadMapping } from "../lib/leadImport";
 import type { Lead } from "../lib/types";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
@@ -10,6 +10,7 @@ import { EmptyState } from "../ui/EmptyState";
 import { Input } from "../ui/Input";
 import { PageHeader } from "../ui/PageHeader";
 import { Select } from "../ui/Select";
+import { SequenceImport } from "../ui/SequenceImport";
 
 type LeadsProps = {
   leads: Lead[];
@@ -17,6 +18,8 @@ type LeadsProps = {
   onEdit: (lead: Lead) => void;
   reload: () => void;
   tell: (message: string) => void;
+  /** Open the campaign a personalized import just created. */
+  onOpenCampaign?: (id: string) => void;
 };
 
 /** One person, as the sheet shows them whichever list they belong to. */
@@ -103,7 +106,7 @@ function ListRow({
  * wherever they are — and opening a list or running a search narrows the sheet to those
  * people, with the way back above them.
  */
-export function Leads({ leads, open, onEdit, reload, tell }: LeadsProps) {
+export function Leads({ leads, open, onEdit, reload, tell, onOpenCampaign }: LeadsProps) {
   const [query, setQuery] = useState("");
   const [listName, setListName] = useState("");
   const [listFilter, setListFilter] = useState("");
@@ -115,6 +118,8 @@ export function Leads({ leads, open, onEdit, reload, tell }: LeadsProps) {
     records: Record<string, unknown>[];
   } | null>(null);
   const [mapping, setMapping] = useState<LeadMapping>({});
+  // A sheet with email_1, email_2… is a sequence, not a plain list of addresses.
+  const sequence = pending ? detectSequenceHeaders(pending.headers) : [];
 
   /** Read the file, then confirm which column is the email before anything is written. The
    *  email column is guessed from its heading, so the common sheet needs one glance. */
@@ -307,6 +312,32 @@ export function Leads({ leads, open, onEdit, reload, tell }: LeadsProps) {
 
       {pending && (
         <div className="confirm" onMouseDown={() => setPending(null)}>
+          {sequence.length > 0 ? (
+            <SequenceImport
+              file={pending.name}
+              headers={pending.headers}
+              records={pending.records}
+              mapping={mapping}
+              onDone={(result) => {
+                setPending(null);
+                reload();
+                tell(
+                  `${result.imported} leads imported into a personalized campaign${
+                    result.skipped.length
+                      ? `; ${result.skipped.length} row${result.skipped.length === 1 ? "" : "s"} skipped`
+                      : ""
+                  }${
+                    result.skipped_steps.length
+                      ? `; ${result.skipped_steps.length} empty step${result.skipped_steps.length === 1 ? "" : "s"} skipped`
+                      : ""
+                  }.`
+                );
+                if (onOpenCampaign) onOpenCampaign(result.campaign_id);
+              }}
+              onCancel={() => setPending(null)}
+              tell={tell}
+            />
+          ) : (
           <div className="confirm-card mapcard" onMouseDown={(event) => event.stopPropagation()}>
             <h3>Map columns</h3>
             <p>
@@ -354,6 +385,7 @@ export function Leads({ leads, open, onEdit, reload, tell }: LeadsProps) {
               </button>
             </div>
           </div>
+          )}
         </div>
       )}
 

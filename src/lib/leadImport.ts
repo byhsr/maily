@@ -1,5 +1,6 @@
 import * as XLSX from "xlsx";
 import { upsertLeads } from "./api";
+import { isValidEmail, missingVariables } from "./logic";
 
 /** Which sheet column feeds which identity field. Every other column stays available to a
  *  message as a `{{variable}}`, so only the fields a send must address are mapped. */
@@ -46,11 +47,17 @@ export function emailScore(header: string): number {
   return 0;
 }
 
-/** The best email column a set of headers offers, or undefined when none looks like one. */
+/** A header that carries a lead's written email: `email_1`, `Email 2`, `EMAIL3`. The number
+ *  is the column's place in the sequence: 1 is the first email, 2 the first follow-up. */
+const SEQUENCE_HEADER = /^email(\d+)$/;
+
+/** The best email column a set of headers offers, or undefined when none looks like one. The
+ *  written-email columns (`email_1`, `email_2`…) are not addresses, so they are skipped. */
 export function detectEmailField(headers: string[]): string | undefined {
   let best: string | undefined;
   let score = 0;
   for (const header of headers) {
+    if (SEQUENCE_HEADER.test(headerKey(header))) continue;
     const value = emailScore(header);
     if (value > score) {
       score = value;
@@ -58,6 +65,103 @@ export function detectEmailField(headers: string[]): string | undefined {
     }
   }
   return best;
+}
+
+/** Every written-email column, in sequence order. `email_1` is the first email, `email_2` the
+ *  first follow-up, and so on. */
+export function detectSequenceHeaders(headers: string[]): SequenceHeader[] {
+  const found = new Map<number, string>();
+  for (const header of headers) {
+    const match = SEQUENCE_HEADER.exec(headerKey(header));
+    if (!match) continue;
+    const index = Number(match[1]);
+    if (index < 1 || found.has(index)) continue;
+    found.set(index, header);
+  }
+  return [...found.entries()]
+    .sort(([one], [two]) => one - two)
+    .map(([sourceIndex, header]) => ({ sourceIndex, header }));
+}
+
+export type SequenceHeader = { sourceIndex: number; header: string };
+
+/** Every value a message may interpolate for one row: the raw columns by their own names,
+ *  then the mapped identity fields under the names the sender knows them by. Mirrors the
+ *  backend's `lead_lookup`, so a preview and a send resolve the same key to the same text. */
+export function rowValues(
+  record: Record<string, unknown>,
+  mapping: LeadMapping
+): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (value === null || value === undefined) continue;
+    values[key] = String(value);
+  }
+  for (const field of ["email", "first_name", "last_name", "company", "title"] as const) {
+    const column = mapping[field];
+    if (column) values[field] = String(record[column] ?? "");
+  }
+  return values;
+}
+
+export type SequenceRowProblem = { row: number; email: string; reason: string };
+
+/** Rows whose address cannot be used at all. A blank or unresolved email body is not a row
+ *  problem — that step is skipped for the lead — so only the address can drop a row. */
+export function validateSequenceRows(
+  records: Record<string, unknown>[],
+  _sequence: SequenceHeader[],
+  mapping: LeadMapping
+): SequenceRowProblem[] {
+  const problems: SequenceRowProblem[] = [];
+  records.forEach((record, index) => {
+    const row = index + 2;
+    const email = mapping.email ? String(record[mapping.email] ?? "").trim() : "";
+    if (!isValidEmail(email)) {
+      problems.push({ row, email, reason: "not an email address" });
+    }
+  });
+  return problems;
+}
+
+export type SequenceStepProblem = {
+  row: number;
+  email: string;
+  sourceIndex: number;
+  reason: string;
+};
+
+/** Cells that will not become a step for their lead: blank, or still asking for a variable
+ *  with no value. The lead still imports; only these steps are left out. */
+export function sequenceStepProblems(
+  records: Record<string, unknown>[],
+  sequence: SequenceHeader[],
+  mapping: LeadMapping
+): SequenceStepProblem[] {
+  const problems: SequenceStepProblem[] = [];
+  records.forEach((record, index) => {
+    const row = index + 2;
+    const email = mapping.email ? String(record[mapping.email] ?? "").trim() : "";
+    if (!isValidEmail(email)) return;
+    const values = rowValues(record, mapping);
+    for (const step of sequence) {
+      const body = String(record[step.header] ?? "").trim();
+      if (!body) {
+        problems.push({ row, email, sourceIndex: step.sourceIndex, reason: "empty" });
+        continue;
+      }
+      const missing = missingVariables(body, values);
+      if (missing.length) {
+        problems.push({
+          row,
+          email,
+          sourceIndex: step.sourceIndex,
+          reason: `uses ${missing.map((key) => `{{${key}}}`).join(", ")} with no value`,
+        });
+      }
+    }
+  });
+  return problems;
 }
 
 /** The other identity fields' usual spellings, compared after `headerKey`. */

@@ -141,6 +141,20 @@ fn slot_for_kind(kind: &str) -> &'static str {
     }
 }
 
+/// The enabled agent a kind writes through, most recently configured first. A kind with no
+/// agent still runs: the run then falls back to the kind's base instructions and the model slot.
+async fn drafting_agent_for(db: &SqlitePool, kind: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT id FROM agent_defs WHERE kind=? AND enabled=1 AND workspace_id=? ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(kind)
+    .bind(active_workspace(db).await)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
 struct LlmOutcome {
     value: Value,
     model: String,
@@ -311,6 +325,11 @@ struct CampaignInput {
     scheduled_at: Option<String>,
     /// The campaign's own daily ceiling, on top of the account limits.
     daily_cap: Option<i64>,
+    /// Whether the first touch is written per lead by an agent rather than sent as the copy
+    /// stored on the campaign itself.
+    ai_write: Option<bool>,
+    /// The CSV column a personalized campaign's first email comes from (`email_1` is 1).
+    first_source_index: Option<i64>,
 }
 /// One follow-up step of a campaign sequence, as the setup form sends it. Position is
 /// assigned by order when saved. The step carries its own message; `template_id` is only a
@@ -327,6 +346,13 @@ struct StepInput {
     body_text: Option<String>,
     delay_minutes: Option<i64>,
     send_date: Option<String>,
+    /// Whether this follow-up is written per lead by an agent rather than sent as the copy
+    /// stored on the step.
+    ai_draft: Option<bool>,
+    /// The CSV column this step's per-lead copy comes from (`email_2` is 2). `None` means a
+    /// shared step whose own body goes to everyone; `Some` means the body lives in
+    /// `lead_step_copy` and this row only carries the timing.
+    source_index: Option<i64>,
 }
 
 /// One scheduled follow-up on a single email. The composer renders each step through the
@@ -676,12 +702,15 @@ async fn list_leads(state: State<'_, AppState>) -> Result<Vec<Value>> {
     let ws = active_workspace(&state.db).await;
     sqlx::query("SELECT id,email,first_name,last_name,company,title,website,list_name,status,custom_fields,source FROM leads WHERE workspace_id=? ORDER BY created_at DESC").bind(&ws).fetch_all(&state.db).await.map_err(err).map(|rows| rows.into_iter().map(|r| json!({"id":r.get::<String,_>("id"),"email":r.get::<String,_>("email"),"first_name":r.get::<Option<String>,_>("first_name"),"last_name":r.get::<Option<String>,_>("last_name"),"company":r.get::<Option<String>,_>("company"),"title":r.get::<Option<String>,_>("title"),"website":r.get::<Option<String>,_>("website"),"list_name":r.get::<String,_>("list_name"),"status":r.get::<String,_>("status"),"source":r.get::<Option<String>,_>("source"),"custom_fields":serde_json::from_str::<Value>(&r.get::<String,_>("custom_fields")).unwrap_or(json!({}))})).collect())
 }
-#[tauri::command]
-async fn upsert_leads(state: State<'_, AppState>, leads: Vec<LeadInput>) -> Result<usize> {
-    let mut tx = state.db.begin().await.map_err(err)?;
-    // Imported leads belong to the workspace that imported them.
-    let ws = active_workspace(&state.db).await;
-    let mut n = 0;
+/// Upserts a batch of leads into one workspace, returning the rows that landed. Suppressed
+/// addresses and rows with no `@` are dropped, exactly as the import has always done.
+async fn upsert_lead_rows(
+    db: &SqlitePool,
+    ws: &str,
+    leads: Vec<LeadInput>,
+) -> Result<Vec<String>> {
+    let mut tx = db.begin().await.map_err(err)?;
+    let mut kept = Vec::new();
     for l in leads {
         let email = l.email.trim().to_lowercase();
         if !email.contains('@') {
@@ -702,7 +731,7 @@ async fn upsert_leads(state: State<'_, AppState>, leads: Vec<LeadInput>) -> Resu
         // rather than being pulled across.
         sqlx::query("INSERT INTO leads(id,email,first_name,last_name,company,title,website,list_name,custom_fields,source,workspace_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET first_name=excluded.first_name,last_name=excluded.last_name,company=excluded.company,title=excluded.title,website=excluded.website,list_name=excluded.list_name,custom_fields=excluded.custom_fields,updated_at=excluded.updated_at WHERE leads.workspace_id=excluded.workspace_id")
             .bind(id())
-            .bind(email)
+            .bind(&email)
             .bind(l.first_name)
             .bind(l.last_name)
             .bind(l.company)
@@ -711,16 +740,23 @@ async fn upsert_leads(state: State<'_, AppState>, leads: Vec<LeadInput>) -> Resu
             .bind(l.list_name.unwrap_or_else(||"Unassigned".into()))
             .bind(l.custom_fields.unwrap_or(json!({})).to_string())
             .bind(l.source.unwrap_or_else(|| "manual".into()))
-            .bind(&ws)
+            .bind(ws)
             .bind(&t)
             .bind(&t)
             .execute(&mut *tx)
             .await
             .map_err(err)?;
-        n += 1;
+        kept.push(email);
     }
     tx.commit().await.map_err(err)?;
-    Ok(n)
+    Ok(kept)
+}
+
+#[tauri::command]
+async fn upsert_leads(state: State<'_, AppState>, leads: Vec<LeadInput>) -> Result<usize> {
+    // Imported leads belong to the workspace that imported them.
+    let ws = active_workspace(&state.db).await;
+    Ok(upsert_lead_rows(&state.db, &ws, leads).await?.len())
 }
 /// Edits a lead in place. Email stays unique, so a clash with another lead is
 /// rejected rather than silently merging the two records.
@@ -1097,10 +1133,11 @@ async fn save_campaign(state: State<'_, AppState>, input: CampaignInput) -> Resu
         .filter(|value| !value.is_empty());
     // A cap of zero or less means "no cap of this campaign's own".
     let cap = input.daily_cap.filter(|cap| *cap > 0);
+    let ai_write = input.ai_write.unwrap_or(false) as i64;
     let t = now();
     let campaign_id = match existing {
         Some(existing) => {
-            let updated = sqlx::query("UPDATE campaigns SET name=?,template_id=?,subject=?,body=?,list_name=?,interval_minutes=?,account_id=?,stop_rules=COALESCE(?,stop_rules),timezone=?,scheduled_at=?,daily_cap=?,updated_at=? WHERE id=?")
+            let updated = sqlx::query("UPDATE campaigns SET name=?,template_id=?,subject=?,body=?,list_name=?,interval_minutes=?,account_id=?,stop_rules=COALESCE(?,stop_rules),timezone=?,scheduled_at=?,daily_cap=?,ai_write=?,first_source_index=COALESCE(?,first_source_index),updated_at=? WHERE id=?")
                 .bind(&name)
                 .bind(input.template_id)
                 .bind(subject)
@@ -1112,6 +1149,8 @@ async fn save_campaign(state: State<'_, AppState>, input: CampaignInput) -> Resu
                 .bind(&timezone)
                 .bind(&scheduled)
                 .bind(cap)
+                .bind(ai_write)
+                .bind(input.first_source_index)
                 .bind(&t)
                 .bind(&existing)
                 .execute(&state.db)
@@ -1125,7 +1164,7 @@ async fn save_campaign(state: State<'_, AppState>, input: CampaignInput) -> Resu
         }
         None => {
             let fresh = id();
-            sqlx::query("INSERT INTO campaigns(id,name,mode,template_id,subject,body,list_name,interval_minutes,account_id,schedule_json,stop_rules,timezone,scheduled_at,daily_cap,workspace_id,created_at,updated_at) VALUES(?,?,'draft',?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            sqlx::query("INSERT INTO campaigns(id,name,mode,template_id,subject,body,list_name,interval_minutes,account_id,schedule_json,stop_rules,timezone,scheduled_at,daily_cap,ai_write,workspace_id,created_at,updated_at) VALUES(?,?,'draft',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
                 .bind(&fresh)
                 .bind(&name)
                 .bind(input.template_id)
@@ -1139,6 +1178,7 @@ async fn save_campaign(state: State<'_, AppState>, input: CampaignInput) -> Resu
                 .bind(&timezone)
                 .bind(&scheduled)
                 .bind(cap)
+                .bind(ai_write)
                 .bind(&ws)
                 .bind(&t)
                 .bind(&t)
@@ -1171,23 +1211,31 @@ async fn save_steps(
         .execute(&mut *tx)
         .await
         .map_err(err)?;
-    for (index, step) in steps.iter().enumerate() {
+    let mut position = 0i64;
+    for step in steps.iter() {
         let body = step.body.as_deref().map(str::trim).unwrap_or("");
-        if body.is_empty() {
+        // A personalized step has no shared body of its own — its copy is per lead — so it is
+        // kept even when the body is empty. A blank shared step is dropped, and positions are
+        // counted rather than taken from the array so dropping one leaves no gap.
+        if body.is_empty() && step.source_index.is_none() {
             continue;
         }
+        position += 1;
         let delay = step.delay_minutes.unwrap_or(0).max(0);
-        sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,template_id,body_md,body_html,body_text,subject_override,enabled,send_date) VALUES(?,?,?,?,?,?,?,?,?,1,?)")
+        let ai_draft = step.ai_draft.unwrap_or(false) as i64;
+        sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,template_id,body_md,body_html,body_text,subject_override,ai_draft,enabled,send_date,source_index) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?)")
             .bind(id())
             .bind(&campaign_id)
-            .bind((index + 1) as i64)
+            .bind(position)
             .bind(delay)
             .bind(trimmed(&step.template_id))
             .bind(body)
             .bind(trimmed(&step.body_html))
             .bind(trimmed(&step.body_text))
             .bind(trimmed(&step.subject))
+            .bind(ai_draft)
             .bind(trimmed(&step.send_date))
+            .bind(step.source_index)
             .execute(&mut *tx)
             .await
             .map_err(err)?;
@@ -1206,6 +1254,466 @@ async fn save_steps(
         )
         .await;
     }
+    Ok(())
+}
+
+/// One step of a personalized import: where it sits, which CSV column feeds it, and how long
+/// after the step before it goes out.
+#[derive(Deserialize)]
+struct SequenceImportStep {
+    position: i64,
+    source_index: i64,
+    delay_minutes: i64,
+    /// The sheet's own header for this column, kept so the editor can offer it by name.
+    header: String,
+}
+/// One lead's rendered copy of one step. The composer rendered it before it was sent here, so
+/// the sender never has to render markdown.
+#[derive(Deserialize, Clone)]
+struct SequenceImportCopy {
+    position: i64,
+    body_md: String,
+    body_html: String,
+    body_text: String,
+}
+#[derive(Deserialize)]
+struct SequenceImportRow {
+    email: String,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    company: Option<String>,
+    title: Option<String>,
+    custom_fields: Option<Value>,
+    copies: Vec<SequenceImportCopy>,
+}
+#[derive(Deserialize)]
+struct SequenceImportInput {
+    /// Attach to an existing draft campaign, or create one named after the file.
+    campaign_id: Option<String>,
+    name: String,
+    list_name: String,
+    subject: String,
+    days_between: Option<i64>,
+    steps: Vec<SequenceImportStep>,
+    rows: Vec<SequenceImportRow>,
+}
+
+/// Turns a CSV of per-lead written emails into a campaign. `email_1` is the first touch and
+/// `email_2..N` are its follow-ups; each lead's bodies live in `lead_step_copy`, keyed by the
+/// column they came from. A row that is blank or still asks for an unresolved variable is
+/// skipped and reported, never imported.
+#[tauri::command]
+async fn import_sequence_campaign(
+    state: State<'_, AppState>,
+    input: SequenceImportInput,
+) -> Result<Value> {
+    let subject = input.subject.trim().to_string();
+    if input.steps.is_empty() {
+        return Err("That sheet has no email_1, email_2… columns".into());
+    }
+    let list = input.list_name.trim().to_string();
+    if list.is_empty() {
+        return Err("Give the list a name".into());
+    }
+    let days = input.days_between.unwrap_or(3).max(0);
+    let ws = active_workspace(&state.db).await;
+    let t = now();
+    // The columns the editor can offer by name, in the sheet's order.
+    let sequence_headers = Value::Array(
+        input
+            .steps
+            .iter()
+            .map(|step| json!({ "source_index": step.source_index, "header": step.header }))
+            .collect(),
+    )
+    .to_string();
+
+    // The campaign: a draft that was already open, or a fresh one named after the import.
+    let campaign_id = match input
+        .campaign_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(existing) => {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM campaigns WHERE id=? AND workspace_id=?")
+                    .bind(existing)
+                    .bind(&ws)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(err)?;
+            match status.as_deref() {
+                None => return Err("That campaign no longer exists".into()),
+                Some("draft") => {}
+                Some(_) => {
+                    return Err("Only a draft campaign can take a personalized import".into())
+                }
+            }
+            sqlx::query("UPDATE campaigns SET personalized=1,first_source_index=?,sequence_headers=?,subject=?,list_name=?,body='',updated_at=? WHERE id=?")
+                .bind(input.steps[0].source_index)
+                .bind(&sequence_headers)
+                .bind(&subject)
+                .bind(&list)
+                .bind(&t)
+                .bind(existing)
+                .execute(&state.db)
+                .await
+                .map_err(err)?;
+            existing.to_string()
+        }
+        None => {
+            let fresh = id();
+            let name = if input.name.trim().is_empty() {
+                "Imported sequence"
+            } else {
+                input.name.trim()
+            };
+            sqlx::query("INSERT INTO campaigns(id,name,mode,subject,body,list_name,interval_minutes,schedule_json,stop_rules,personalized,first_source_index,sequence_headers,workspace_id,created_at,updated_at) VALUES(?,?,'draft',?,'',?,5,'{}',?,1,?,?,?,?,?)")
+                .bind(&fresh)
+                .bind(name)
+                .bind(&subject)
+                .bind(&list)
+                .bind(json!({"reply": true, "bounce": true, "ooo": true}).to_string())
+                .bind(input.steps[0].source_index)
+                .bind(&sequence_headers)
+                .bind(&ws)
+                .bind(&t)
+                .bind(&t)
+                .execute(&state.db)
+                .await
+                .map_err(err)?;
+            fresh
+        }
+    };
+
+    // Validate every row before anything is written. A blank or unresolved cell is a step
+    // that lead simply does not have: it is skipped, and the row still imports. Only a row
+    // with no usable email content at all is left out.
+    let mut leads = Vec::new();
+    let mut copies: Vec<(String, i64, SequenceImportCopy)> = Vec::new();
+    let mut skipped = Vec::new();
+    let mut skipped_steps = Vec::new();
+    for row in &input.rows {
+        let email = row.email.trim().to_lowercase();
+        if !email.contains('@') {
+            skipped.push(json!({ "email": row.email, "reason": "not an email address" }));
+            continue;
+        }
+        let mut accepted: Vec<(&SequenceImportStep, &SequenceImportCopy)> = Vec::new();
+        for step in &input.steps {
+            let copy = row.copies.iter().find(|copy| copy.position == step.position);
+            let reason = match copy {
+                None => Some("empty".to_string()),
+                Some(copy) if copy.body_md.trim().is_empty() => Some("empty".to_string()),
+                // The rendered pair is what sends, so a variable left standing there is the
+                // unresolved one. The markdown source may legitimately still name its variables.
+                Some(copy)
+                    if [copy.body_html.as_str(), copy.body_text.as_str()]
+                        .iter()
+                        .any(|text| text.contains("{{") || text.contains("}}")) =>
+                {
+                    Some("unresolved variable".to_string())
+                }
+                Some(_) => None,
+            };
+            match (reason, copy) {
+                (None, Some(copy)) => accepted.push((step, copy)),
+                (reason, _) => skipped_steps.push(json!({
+                    "email": email,
+                    "position": step.position,
+                    "reason": reason.unwrap_or_else(|| "empty".into()),
+                })),
+            }
+        }
+        if accepted.is_empty() {
+            skipped.push(json!({ "email": email, "reason": "no email content" }));
+            continue;
+        }
+        leads.push(LeadInput {
+            email: email.clone(),
+            first_name: row.first_name.clone(),
+            last_name: row.last_name.clone(),
+            company: row.company.clone(),
+            title: row.title.clone(),
+            website: None,
+            list_name: Some(list.clone()),
+            custom_fields: row.custom_fields.clone(),
+            source: Some("import".into()),
+        });
+        for (step, copy) in accepted {
+            copies.push((email.clone(), step.source_index, copy.clone()));
+        }
+    }
+    let kept = upsert_lead_rows(&state.db, &ws, leads).await?;
+    let kept: std::collections::HashSet<String> = kept.into_iter().collect();
+
+    let mut tx = state.db.begin().await.map_err(err)?;
+    // A personalized campaign has one first-email subject, not an A/B split.
+    sqlx::query("DELETE FROM campaign_subjects WHERE campaign_id=?")
+        .bind(&campaign_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+    sqlx::query("DELETE FROM sequence_steps WHERE campaign_id=?")
+        .bind(&campaign_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+    for step in &input.steps {
+        // Position 0 is the first touch and lives on the campaign row.
+        if step.position == 0 {
+            continue;
+        }
+        let delay = if step.delay_minutes > 0 {
+            step.delay_minutes
+        } else {
+            days * 1440
+        };
+        sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,body_md,enabled,send_date,source_index) VALUES(?,?,?,?,'',1,NULL,?)")
+            .bind(id())
+            .bind(&campaign_id)
+            .bind(step.position)
+            .bind(delay)
+            .bind(step.source_index)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+    }
+    sqlx::query("DELETE FROM lead_step_copy WHERE campaign_id=?")
+        .bind(&campaign_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+    for (email, source_index, copy) in &copies {
+        if !kept.contains(email) {
+            continue;
+        }
+        let lead_id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM leads WHERE email=? AND workspace_id=?")
+                .bind(email)
+                .bind(&ws)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(err)?;
+        let Some(lead_id) = lead_id else { continue };
+        sqlx::query("INSERT INTO lead_step_copy(campaign_id,lead_id,source_index,body_md,body_html,body_text,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
+            .bind(&campaign_id)
+            .bind(&lead_id)
+            .bind(source_index)
+            .bind(&copy.body_md)
+            .bind(&copy.body_html)
+            .bind(&copy.body_text)
+            .bind(&t)
+            .bind(&t)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+    }
+    tx.commit().await.map_err(err)?;
+
+    Ok(json!({
+        "campaign_id": campaign_id,
+        "imported": kept.len(),
+        "skipped": skipped,
+        "skipped_steps": skipped_steps,
+        "list_name": list,
+    }))
+}
+
+/// One lead's schedule: the first touch and every follow-up, with the per-lead copy each step
+/// will actually send. Sent steps come back marked so the editor can leave them alone.
+#[tauri::command]
+async fn lead_schedule(
+    state: State<'_, AppState>,
+    campaign_id: String,
+    lead_id: String,
+) -> Result<Value> {
+    let lead = sqlx::query("SELECT id,email,first_name,last_name,company,title,website,list_name,custom_fields,status FROM leads WHERE id=?")
+        .bind(&lead_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(err)?
+        .ok_or("That lead no longer exists")?;
+    let campaign_row = sqlx::query("SELECT personalized,first_source_index FROM campaigns WHERE id=?")
+        .bind(&campaign_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(err)?
+        .ok_or("Campaign not found")?;
+    let personalized = campaign_row.get::<i64, _>("personalized");
+    let first_index = campaign_row.get::<i64, _>("first_source_index");
+    let enrolment = sqlx::query("SELECT state,step_position,next_due_at FROM campaign_leads WHERE campaign_id=? AND lead_id=?")
+        .bind(&campaign_id)
+        .bind(&lead_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(err)?;
+    let current = enrolment
+        .as_ref()
+        .map(|row| row.get::<i64, _>("step_position"))
+        .unwrap_or(0);
+    let due_at = enrolment
+        .as_ref()
+        .and_then(|row| row.get::<Option<String>, _>("next_due_at"));
+    let state_text = enrolment
+        .as_ref()
+        .map(|row| row.get::<String, _>("state"))
+        .unwrap_or_else(|| "draft".into());
+
+    let step_rows = sqlx::query("SELECT position,source_index FROM sequence_steps WHERE campaign_id=? AND enabled=1 ORDER BY position")
+        .bind(&campaign_id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(err)?;
+    let mut meta: Vec<(i64, Option<i64>)> =
+        vec![(0, (personalized != 0 && first_index > 0).then_some(first_index))];
+    for row in &step_rows {
+        meta.push((
+            row.get::<i64, _>("position"),
+            row.get::<Option<i64>, _>("source_index"),
+        ));
+    }
+    let mut steps = Vec::new();
+    for (position, source_index) in meta {
+        let sent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM send_logs WHERE campaign_id=? AND lead_id=? AND step_position=?",
+        )
+        .bind(&campaign_id)
+        .bind(&lead_id)
+        .bind(position)
+        .fetch_one(&state.db)
+        .await
+        .map_err(err)?;
+        let copy = match source_index {
+            Some(index) => sqlx::query("SELECT body_md,body_html,body_text FROM lead_step_copy WHERE campaign_id=? AND lead_id=? AND source_index=?")
+                .bind(&campaign_id)
+                .bind(&lead_id)
+                .bind(index)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(err)?,
+            None => None,
+        };
+        steps.push(json!({
+            "position": position,
+            "source_index": source_index,
+            "personalized": source_index.is_some(),
+            "has_copy": copy.is_some(),
+            "sent": sent > 0,
+            "passed": position < current,
+            "due_at": if position == current { due_at.clone() } else { None::<String> },
+            "body_md": copy.as_ref().and_then(|r| r.get::<Option<String>, _>("body_md")),
+            "body_html": copy.as_ref().and_then(|r| r.get::<Option<String>, _>("body_html")),
+            "body_text": copy.as_ref().and_then(|r| r.get::<Option<String>, _>("body_text")),
+        }));
+    }
+    let custom = lead
+        .get::<String, _>("custom_fields")
+        .parse::<Value>()
+        .unwrap_or_else(|_| json!({}));
+
+    Ok(json!({
+        "lead": {
+            "id": lead.get::<String, _>("id"),
+            "email": lead.get::<String, _>("email"),
+            "first_name": lead.get::<Option<String>, _>("first_name"),
+            "last_name": lead.get::<Option<String>, _>("last_name"),
+            "company": lead.get::<Option<String>, _>("company"),
+            "title": lead.get::<Option<String>, _>("title"),
+            "website": lead.get::<Option<String>, _>("website"),
+            "list_name": lead.get::<String, _>("list_name"),
+            "status": lead.get::<String, _>("status"),
+            "custom_fields": custom,
+        },
+        "state": state_text,
+        "current_step": current,
+        "steps": steps,
+    }))
+}
+
+/// Changes one lead's pending copy of one step. Only a personalized step can be edited here,
+/// and only before it has been sent; the rendered pair is written with the markdown so the
+/// sender still has exactly one version of the message.
+#[tauri::command]
+async fn update_lead_step_copy(
+    state: State<'_, AppState>,
+    campaign_id: String,
+    lead_id: String,
+    position: i64,
+    body_md: String,
+    body_html: String,
+    body_text: String,
+) -> Result<()> {
+    let source_index: Option<i64> = if position == 0 {
+        let campaign_row = sqlx::query("SELECT personalized,first_source_index FROM campaigns WHERE id=?")
+            .bind(&campaign_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(err)?
+            .ok_or("Campaign not found")?;
+        let personalized = campaign_row.get::<i64, _>("personalized") != 0;
+        let first_index = campaign_row.get::<i64, _>("first_source_index");
+        (personalized && first_index > 0).then_some(first_index)
+    } else {
+        sqlx::query_scalar("SELECT source_index FROM sequence_steps WHERE campaign_id=? AND position=? AND enabled=1")
+            .bind(&campaign_id)
+            .bind(position)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(err)?
+            .flatten()
+    };
+    let Some(source_index) = source_index else {
+        return Err("That step is not personalized".into());
+    };
+    if body_md.trim().is_empty() {
+        return Err("Write the email first".into());
+    }
+    if [body_html.as_str(), body_text.as_str()]
+        .iter()
+        .any(|text| text.contains("{{") || text.contains("}}"))
+    {
+        return Err("Fill in or remove the remaining {{variables}} before saving".into());
+    }
+    let sent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM send_logs WHERE campaign_id=? AND lead_id=? AND step_position=?",
+    )
+    .bind(&campaign_id)
+    .bind(&lead_id)
+    .bind(position)
+    .fetch_one(&state.db)
+    .await
+    .map_err(err)?;
+    if sent > 0 {
+        return Err("That email has already been sent".into());
+    }
+    // The sequence has already moved past this step for this lead, so a save here would never
+    // be reached.
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT step_position FROM campaign_leads WHERE campaign_id=? AND lead_id=?")
+            .bind(&campaign_id)
+            .bind(&lead_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(err)?;
+    if current.is_some_and(|current| current > position) {
+        return Err("That step has already gone by for this lead".into());
+    }
+    // Upsert, because a blank CSV cell left this step with no copy row and the editor is how a
+    // person fills it in before the sequence reaches it.
+    sqlx::query("INSERT INTO lead_step_copy(campaign_id,lead_id,source_index,body_md,body_html,body_text,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(campaign_id,lead_id,source_index) DO UPDATE SET body_md=excluded.body_md,body_html=excluded.body_html,body_text=excluded.body_text,updated_at=excluded.updated_at")
+        .bind(&campaign_id)
+        .bind(&lead_id)
+        .bind(source_index)
+        .bind(&body_md)
+        .bind(&body_html)
+        .bind(&body_text)
+        .bind(now())
+        .bind(now())
+        .execute(&state.db)
+        .await
+        .map_err(err)?;
     Ok(())
 }
 
@@ -1594,7 +2102,7 @@ async fn campaign_series(state: State<'_, AppState>, campaign_id: String, days: 
 /// enrolled lead with the state it is in and when it was last sent to.
 #[tauri::command]
 async fn campaign_detail(state: State<'_, AppState>, campaign_id: String) -> Result<Value> {
-    let c = sqlx::query("SELECT id,name,status,mode,approved_at,template_id,subject,body,list_name,interval_minutes,account_id,last_sent_at,created_at,stop_rules,timezone,scheduled_at,daily_cap FROM campaigns WHERE id=?")
+    let c = sqlx::query("SELECT id,name,status,mode,approved_at,template_id,subject,body,list_name,interval_minutes,account_id,last_sent_at,created_at,stop_rules,timezone,scheduled_at,daily_cap,ai_write,personalized,first_source_index,sequence_headers FROM campaigns WHERE id=?")
         .bind(&campaign_id)
         .fetch_optional(&state.db)
         .await
@@ -1653,7 +2161,7 @@ async fn campaign_detail(state: State<'_, AppState>, campaign_id: String) -> Res
         })
         .collect();
 
-    let step_rows = sqlx::query("SELECT position,template_id,subject_override,body_md,delay_minutes,send_date FROM sequence_steps WHERE campaign_id=? AND enabled=1 ORDER BY position")
+    let step_rows = sqlx::query("SELECT position,template_id,subject_override,body_md,delay_minutes,send_date,ai_draft,source_index FROM sequence_steps WHERE campaign_id=? AND enabled=1 ORDER BY position")
         .bind(&campaign_id)
         .fetch_all(&state.db)
         .await
@@ -1668,6 +2176,8 @@ async fn campaign_detail(state: State<'_, AppState>, campaign_id: String) -> Res
                 "body": r.get::<Option<String>, _>("body_md"),
                 "delay_minutes": r.get::<i64, _>("delay_minutes"),
                 "send_date": r.get::<Option<String>, _>("send_date"),
+                "ai_draft": r.get::<i64, _>("ai_draft") != 0,
+                "source_index": r.get::<Option<i64>, _>("source_index"),
             })
         })
         .collect();
@@ -1706,6 +2216,13 @@ async fn campaign_detail(state: State<'_, AppState>, campaign_id: String) -> Res
             "timezone": c.get::<Option<String>, _>("timezone"),
             "scheduled_at": c.get::<Option<String>, _>("scheduled_at"),
             "daily_cap": c.get::<Option<i64>, _>("daily_cap"),
+            "ai_write": c.get::<i64, _>("ai_write") != 0,
+            "personalized": c.get::<i64, _>("personalized") != 0,
+            "first_source_index": c.get::<i64, _>("first_source_index"),
+            "sequence_headers": c
+                .get::<Option<String>, _>("sequence_headers")
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or_else(|| json!([])),
         },
         "counts": Value::Object(counts),
         "leads": leads,
@@ -1732,7 +2249,7 @@ async fn duplicate_campaign(state: State<'_, AppState>, campaign_id: String) -> 
 /// statement that is out by one does not make a slightly wrong copy, it makes a command that
 /// fails every single time it is used.
 async fn copy_campaign(db: &SqlitePool, campaign_id: &str) -> Result<String> {
-    let source = sqlx::query("SELECT name,template_id,subject,body,list_name,interval_minutes,account_id,stop_rules,schedule_json,workspace_id,timezone,scheduled_at,daily_cap FROM campaigns WHERE id=?")
+    let source = sqlx::query("SELECT name,template_id,subject,body,list_name,interval_minutes,account_id,stop_rules,schedule_json,workspace_id,timezone,scheduled_at,daily_cap,personalized,first_source_index,sequence_headers FROM campaigns WHERE id=?")
         .bind(campaign_id)
         .fetch_optional(db)
         .await
@@ -1741,7 +2258,7 @@ async fn copy_campaign(db: &SqlitePool, campaign_id: &str) -> Result<String> {
     let fresh = id();
     let t = now();
     let name = format!("{} (copy)", source.get::<String, _>("name"));
-    sqlx::query("INSERT INTO campaigns(id,name,mode,template_id,subject,body,list_name,interval_minutes,account_id,schedule_json,stop_rules,timezone,scheduled_at,daily_cap,workspace_id,created_at,updated_at) VALUES(?,?,'draft',?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO campaigns(id,name,mode,template_id,subject,body,list_name,interval_minutes,account_id,schedule_json,stop_rules,timezone,scheduled_at,daily_cap,personalized,first_source_index,sequence_headers,workspace_id,created_at,updated_at) VALUES(?,?,'draft',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&fresh)
         .bind(&name)
         .bind(source.get::<Option<String>, _>("template_id"))
@@ -1755,6 +2272,9 @@ async fn copy_campaign(db: &SqlitePool, campaign_id: &str) -> Result<String> {
         .bind(source.get::<Option<String>, _>("timezone"))
         .bind(source.get::<Option<String>, _>("scheduled_at"))
         .bind(source.get::<Option<i64>, _>("daily_cap"))
+        .bind(source.get::<i64, _>("personalized"))
+        .bind(source.get::<i64, _>("first_source_index"))
+        .bind(source.get::<Option<String>, _>("sequence_headers"))
         .bind(source.get::<String, _>("workspace_id"))
         .bind(&t)
         .bind(&t)
@@ -1762,8 +2282,17 @@ async fn copy_campaign(db: &SqlitePool, campaign_id: &str) -> Result<String> {
         .await
         .map_err(err)?;
     // Each step carries its own message, so the copy needs no template lookup.
-    sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,template_id,body_md,subject_override,enabled,send_date) SELECT lower(hex(randomblob(16))),?,position,delay_minutes,template_id,body_md,subject_override,enabled,send_date FROM sequence_steps WHERE campaign_id=?")
+    sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,template_id,body_md,subject_override,enabled,send_date,source_index) SELECT lower(hex(randomblob(16))),?,position,delay_minutes,template_id,body_md,subject_override,enabled,send_date,source_index FROM sequence_steps WHERE campaign_id=?")
         .bind(&fresh)
+        .bind(campaign_id)
+        .execute(db)
+        .await
+        .map_err(err)?;
+    // A personalized campaign's bodies live with each lead, so the duplicate needs them too.
+    sqlx::query("INSERT INTO lead_step_copy(campaign_id,lead_id,source_index,subject,body_md,body_html,body_text,created_at,updated_at) SELECT ?,lead_id,source_index,subject,body_md,body_html,body_text,?,? FROM lead_step_copy WHERE campaign_id=?")
+        .bind(&fresh)
+        .bind(&t)
+        .bind(&t)
         .bind(campaign_id)
         .execute(db)
         .await
@@ -2088,6 +2617,12 @@ async fn campaign_followup_send_now(
             .fetch_one(&state.db)
             .await
             .map_err(err)?;
+    // The lead has nothing written for this step, so there is nothing to send by hand either.
+    // Move it on and say so rather than claiming a send that would only be blocked.
+    if !lead_has_step(&state.db, &campaign_id, &lead_id, step).await? {
+        advance_step(&state.db, &campaign_id, &lead_id, step).await?;
+        return Err("That email is empty for this lead; it was skipped".into());
+    }
 
     // A follow-up goes out from the mailbox the first email did. A reply from a different address
     // is a new conversation at the other end, whatever headers it carries, so the step that
@@ -2419,6 +2954,107 @@ async fn preview_knowledge(
     categories: Option<Vec<String>>,
 ) -> Result<String> {
     Ok(knowledge_context(&state.db, &categories.unwrap_or_default()).await)
+}
+
+/// One line of the send-history digest: when, which campaign and step, how it went, to whom, and
+/// the subject that went out.
+fn history_line(at: &str, campaign: &str, step: i64, who: &str, status: &str, subject: &str) -> String {
+    let label = if step <= 0 {
+        "first touch".to_string()
+    } else {
+        format!("follow-up {step}")
+    };
+    let prefix = if campaign.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{} · ", campaign.trim())
+    };
+    format!("- {at} · {prefix}{label} · {status} · to {who} · {subject}\n")
+}
+
+/// What this workspace has already written, as a compact digest an agent — or the operator — can
+/// read: the recent sends across the workspace, and, when asked about one lead, everything that
+/// went to that lead and any reply they sent. Read-only, workspace-scoped, and deliberately
+/// short: the point is what was said and to whom, not a full archive.
+async fn history_context(db: &SqlitePool, lead_id: Option<&str>) -> String {
+    let ws = active_workspace(db).await;
+    let mut out = String::new();
+
+    if let Ok(rows) = sqlx::query("SELECT s.subject,s.step_position,s.status,s.created_at,l.email,l.first_name,l.company,c.name AS campaign FROM send_logs s LEFT JOIN leads l ON l.id=s.lead_id LEFT JOIN campaigns c ON c.id=s.campaign_id WHERE s.workspace_id=? ORDER BY s.created_at DESC LIMIT 20")
+        .bind(&ws)
+        .fetch_all(db)
+        .await
+    {
+        if !rows.is_empty() {
+            out.push_str("Recent sends (newest first):\n");
+            for row in &rows {
+                let who = row
+                    .get::<Option<String>, _>("company")
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| row.get::<Option<String>, _>("first_name"))
+                    .or_else(|| row.get::<Option<String>, _>("email"))
+                    .unwrap_or_else(|| "a lead".to_string());
+                out.push_str(&history_line(
+                    &row.get::<String, _>("created_at"),
+                    row.get::<Option<String>, _>("campaign").as_deref().unwrap_or(""),
+                    row.get::<i64, _>("step_position"),
+                    &who,
+                    &row.get::<String, _>("status"),
+                    row.get::<Option<String>, _>("subject").as_deref().unwrap_or(""),
+                ));
+            }
+        }
+    }
+
+    if let Some(lead_id) = lead_id {
+        if let Ok(rows) = sqlx::query("SELECT subject,step_position,status,created_at FROM send_logs WHERE workspace_id=? AND lead_id=? ORDER BY created_at DESC LIMIT 10")
+            .bind(&ws)
+            .bind(lead_id)
+            .fetch_all(db)
+            .await
+        {
+            if !rows.is_empty() {
+                out.push_str("\nThis lead was already written to:\n");
+                for row in &rows {
+                    out.push_str(&history_line(
+                        &row.get::<String, _>("created_at"),
+                        "",
+                        row.get::<i64, _>("step_position"),
+                        "them",
+                        &row.get::<String, _>("status"),
+                        row.get::<Option<String>, _>("subject").as_deref().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+        if let Ok(rows) = sqlx::query("SELECT m.subject,m.received_at,m.raw_excerpt FROM inbox_messages m WHERE m.ours=0 AND m.deleted_at IS NULL AND m.workspace_id=? AND m.thread_id IN (SELECT thread_ref FROM campaign_leads WHERE lead_id=? AND thread_ref IS NOT NULL) ORDER BY m.received_at DESC LIMIT 5")
+            .bind(&ws)
+            .bind(lead_id)
+            .fetch_all(db)
+            .await
+        {
+            if !rows.is_empty() {
+                out.push_str("\nThey replied:\n");
+                for row in &rows {
+                    out.push_str(&format!(
+                        "- {}: {}\n",
+                        row.get::<Option<String>, _>("received_at").unwrap_or_default(),
+                        row.get::<Option<String>, _>("raw_excerpt")
+                            .or_else(|| row.get::<Option<String>, _>("subject"))
+                            .unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+/// The history block an agent would read, so a person can see exactly what it was given.
+#[tauri::command]
+async fn send_history(state: State<'_, AppState>, lead_id: Option<String>) -> Result<String> {
+    Ok(history_context(&state.db, lead_id.as_deref()).await)
 }
 
 /// The loopback address Maily listens on for the OAuth redirect. Registered once in
@@ -3027,8 +3663,9 @@ async fn delete_agent(state: State<'_, AppState>, id: String) -> Result<()> {
         .map_err(err)?;
     Ok(())
 }
-/// Learns the operator's voice from their templates and anything sent since
-/// send_logs started keeping bodies, and replaces the previous analysis entry.
+/// Learns the operator's writing from their templates and anything sent since send_logs
+/// started keeping bodies: voice, and the offers, ICPs and proof points their own words show.
+/// Replaces the previous analysis entries as one set.
 #[tauri::command]
 async fn analyze_style(state: State<'_, AppState>) -> Result<String> {
     // A style profile is learned from this workspace's own writing, never another's.
@@ -3067,64 +3704,98 @@ async fn analyze_style(state: State<'_, AppState>) -> Result<String> {
 
     let model = model_for(&state.db, "style_model").await?;
     let prompt = format!(
-        "Study the writing samples below and return strict JSON {{\"title\":\"...\",\"profile\":\"...\",\"rules\":[\"...\"]}}. The profile describes the author's voice in a short paragraph; each rule is one imperative do-or-do-not line a copywriter can follow. Say nothing that the samples do not support.\n\nSamples:\n{}",
+        "Study the writing samples below and return strict JSON: {{\"style\":{{\"title\":\"...\",\"profile\":\"...\",\"rules\":[\"...\"]}},\"offers\":[{{\"title\":\"...\",\"content\":\"...\"}}],\"icps\":[{{\"title\":\"...\",\"content\":\"...\"}}],\"proof\":[{{\"title\":\"...\",\"content\":\"...\"}}]}}. style.profile describes the author's voice in a short paragraph and each style rule is one imperative do-or-do-not line a copywriter can follow. offers, icps and proof record what the samples actually say this business sells, who it is written for, and which proof points it cites — only what the samples support, and an empty list when the samples do not show it.\n\nSamples:\n{}",
         corpus.chars().take(12000).collect::<String>()
     );
     let outcome = llm_json(
         state.inner(),
         &model,
-        Some("You analyse writing style and reply with strict JSON only."),
+        Some("You analyse writing and reply with strict JSON only."),
         &prompt,
         180,
     )
     .await?;
 
-    let title = outcome.value["title"]
+    let style = &outcome.value["style"];
+    let style_title = style["title"]
         .as_str()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("Writing style profile")
-        .to_string();
-    let mut content = outcome.value["profile"]
-        .as_str()
-        .unwrap_or("")
         .trim()
         .to_string();
-    if let Some(rules) = outcome.value["rules"].as_array() {
+    let mut style_content = style["profile"].as_str().unwrap_or("").trim().to_string();
+    if let Some(rules) = style["rules"].as_array() {
         let lines: Vec<String> = rules
             .iter()
             .filter_map(|rule| rule.as_str().map(|text| format!("- {}", text.trim())))
             .collect();
         if !lines.is_empty() {
-            content.push_str("\n\nRules:\n");
-            content.push_str(&lines.join("\n"));
+            style_content.push_str("\n\nRules:\n");
+            style_content.push_str(&lines.join("\n"));
         }
     }
-    if content.is_empty() {
+    if style_content.is_empty() {
         return Err("The model returned an empty style profile".into());
     }
 
-    sqlx::query("DELETE FROM knowledge WHERE category='style' AND source='analysis' AND workspace_id=?")
-        .bind(active_workspace(&state.db).await)
+    // Every analysis entry is replaced together, so what the drafter reads is always one coherent
+    // picture of this workspace's writing rather than a mix of old and new.
+    let ws = active_workspace(&state.db).await;
+    sqlx::query("DELETE FROM knowledge WHERE source='analysis' AND workspace_id=?")
+        .bind(&ws)
         .execute(&state.db)
         .await
         .map_err(err)?;
+
+    let first = insert_analysis(&state.db, &ws, "style", &style_title, style_content.trim()).await?;
+    for (key, category) in [("offers", "offer"), ("icps", "icp"), ("proof", "proof")] {
+        let Some(items) = outcome.value[key].as_array() else {
+            continue;
+        };
+        for item in items {
+            let title = item["title"].as_str().unwrap_or("").trim();
+            let content = item["content"].as_str().unwrap_or("").trim();
+            if title.is_empty() && content.is_empty() {
+                continue;
+            }
+            let title = if title.is_empty() { "Untitled" } else { title };
+            insert_analysis(&state.db, &ws, category, title, content).await?;
+        }
+    }
+    Ok(first)
+}
+
+/// Files one learned entry as an approved analysis record in this workspace.
+async fn insert_analysis(
+    db: &SqlitePool,
+    ws: &str,
+    category: &str,
+    title: &str,
+    content: &str,
+) -> Result<String> {
     let entry = id();
     let t = now();
-    sqlx::query("INSERT INTO knowledge(id,category,title,content,approved,tags,source,workspace_id,created_at,updated_at) VALUES(?,'style',?,?,1,'[\"analysis\"]','analysis',?,?,?)")
+    sqlx::query("INSERT INTO knowledge(id,category,title,content,approved,tags,source,workspace_id,created_at,updated_at) VALUES(?,?,?,?,1,'[\"analysis\"]','analysis',?,?,?)")
         .bind(&entry)
-        .bind(&title)
-        .bind(content.trim())
-        .bind(active_workspace(&state.db).await)
+        .bind(category)
+        .bind(title)
+        .bind(content)
+        .bind(ws)
         .bind(&t)
         .bind(&t)
-        .execute(&state.db)
+        .execute(db)
         .await
         .map_err(err)?;
     Ok(entry)
 }
 /// Base instructions for a kind, then the agent's own prompt, then the knowledge
 /// base entries that agent is scoped to.
-async fn build_agent_system(st: &AppState, kind: &str, agent_id: Option<&str>) -> String {
+async fn build_agent_system(
+    st: &AppState,
+    kind: &str,
+    agent_id: Option<&str>,
+    lead_id: Option<&str>,
+) -> String {
     let mut parts = vec![agent_system_prompt(kind)];
     let mut categories: Vec<String> = Vec::new();
     if let Some(agent_id) = agent_id {
@@ -3147,17 +3818,24 @@ async fn build_agent_system(st: &AppState, kind: &str, agent_id: Option<&str>) -
     if !knowledge.is_empty() {
         parts.push(format!("Knowledge base:\n{knowledge}"));
     }
+    // What this workspace has already sent, and this lead's own history when there is one, so a
+    // drafter follows the conversation that is already open rather than starting from nothing.
+    let history = history_context(&st.db, lead_id).await;
+    if !history.is_empty() {
+        parts.push(format!("Send history:\n{history}"));
+    }
     parts.join("\n\n")
 }
 
 /// A drafting run produces a proposal, never a send.
 async fn file_draft(
-    st: &AppState,
+    db: &SqlitePool,
     run_id: &str,
     agent_id: Option<&str>,
     campaign_id: &str,
     lead_id: &str,
     node_id: Option<&str>,
+    step_position: i64,
     model: &str,
     value: &Value,
 ) {
@@ -3169,12 +3847,13 @@ async fn file_draft(
     let draft = id();
     let t = now();
     let _ = sqlx::query(
-        "INSERT INTO email_drafts(id,campaign_id,lead_id,node_id,agent_id,run_id,subject,body,state,rationale,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'proposed',?,?,?,?)",
+        "INSERT INTO email_drafts(id,campaign_id,lead_id,node_id,step_position,agent_id,run_id,subject,body,state,rationale,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'proposed',?,?,?,?)",
     )
     .bind(&draft)
     .bind(campaign_id)
     .bind(lead_id)
     .bind(node_id)
+    .bind(step_position)
     .bind(agent_id)
     .bind(run_id)
     .bind(subject)
@@ -3183,8 +3862,118 @@ async fn file_draft(
     .bind(model)
     .bind(&t)
     .bind(&t)
-    .execute(&st.db)
+    .execute(db)
     .await;
+}
+
+/// The copy a step actually goes out with. An agent-written email is a proposal until a human
+/// approves it: an approved draft is what sends, in place of the step's shared copy. A step set
+/// to be written by an agent with no approved draft flags the lead and returns an error — nothing
+/// goes out that a person has not seen.
+#[derive(Debug)]
+struct Outgoing {
+    subject: String,
+    markdown: Option<String>,
+    body: String,
+    html: Option<String>,
+    draft_id: Option<String>,
+}
+
+async fn outgoing_copy(
+    db: &SqlitePool,
+    kind: &str,
+    campaign: &str,
+    lead_id: &str,
+    step: i64,
+    source_index: Option<i64>,
+    fallback: (String, Option<String>, String, Option<String>),
+) -> Result<Outgoing> {
+    let expects_ai = if kind == "single" {
+        false
+    } else if step == 0 {
+        sqlx::query_scalar::<_, i64>("SELECT ai_write FROM campaigns WHERE id=?")
+            .bind(campaign)
+            .fetch_optional(db)
+            .await
+            .map_err(err)?
+            .unwrap_or(0)
+            != 0
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT ai_draft FROM sequence_steps WHERE campaign_id=? AND position=? AND enabled=1",
+        )
+        .bind(campaign)
+        .bind(step)
+        .fetch_optional(db)
+        .await
+        .map_err(err)?
+        .unwrap_or(0)
+            != 0
+    };
+    let approved = sqlx::query("SELECT id,subject,body FROM email_drafts WHERE campaign_id=? AND lead_id=? AND step_position=? AND state='approved' ORDER BY updated_at DESC LIMIT 1")
+        .bind(campaign)
+        .bind(lead_id)
+        .bind(step)
+        .fetch_optional(db)
+        .await
+        .map_err(err)?;
+    match approved {
+        Some(draft) => Ok(Outgoing {
+            subject: draft.get::<String, _>("subject"),
+            markdown: Some(draft.get::<String, _>("body")),
+            body: draft.get::<String, _>("body"),
+            html: None,
+            draft_id: Some(draft.get::<String, _>("id")),
+        }),
+        None if expects_ai => {
+            sqlx::query("UPDATE leads SET status='needs_attention',updated_at=? WHERE id=?")
+                .bind(now())
+                .bind(lead_id)
+                .execute(db)
+                .await
+                .map_err(err)?;
+            log(db, "warn", "ai_draft_missing", lead_id).await;
+            Err("This step is set to be written by an agent; approve a draft first".into())
+        }
+        None => {
+            // An imported, per-lead body outranks the shared copy. It was rendered with this
+            // lead's values before it was stored, so it is what this lead wrote.
+            if let Some(index) = source_index {
+                if let Some(copy) = sqlx::query("SELECT subject,body_md,body_html,body_text FROM lead_step_copy WHERE campaign_id=? AND lead_id=? AND source_index=?")
+                    .bind(campaign)
+                    .bind(lead_id)
+                    .bind(index)
+                    .fetch_optional(db)
+                    .await
+                    .map_err(err)?
+                {
+                    let text = copy
+                        .get::<Option<String>, _>("body_text")
+                        .or_else(|| copy.get::<Option<String>, _>("body_md"))
+                        .unwrap_or_default();
+                    return Ok(Outgoing {
+                        subject: copy
+                            .get::<Option<String>, _>("subject")
+                            .unwrap_or_else(|| fallback.0.clone()),
+                        markdown: copy.get::<Option<String>, _>("body_md"),
+                        body: text,
+                        html: copy
+                            .get::<Option<String>, _>("body_html")
+                            .filter(|value| !value.trim().is_empty()),
+                        draft_id: None,
+                    });
+                }
+            }
+            let (subject, markdown, body, html) = fallback;
+            Ok(Outgoing {
+                subject,
+                markdown,
+                body,
+                html,
+                draft_id: None,
+            })
+        }
+    }
 }
 
 async fn execute_agent(st: &AppState, run_id: &str) -> Result<()> {
@@ -3208,7 +3997,7 @@ async fn execute_agent(st: &AppState, run_id: &str) -> Result<()> {
         .await
         .map_err(err)?;
 
-    let system = build_agent_system(st, &kind, agent_id.as_deref()).await;
+    let system = build_agent_system(st, &kind, agent_id.as_deref(), lead_id.as_deref()).await;
     let outcome = llm_json(
         st,
         &model,
@@ -3235,12 +4024,13 @@ async fn execute_agent(st: &AppState, run_id: &str) -> Result<()> {
                     (campaign_id.as_deref(), lead_id.as_deref())
                 {
                     file_draft(
-                        st,
+                        &st.db,
                         run_id,
                         agent_id.as_deref(),
                         campaign_id,
                         lead_id,
                         input["node_id"].as_str(),
+                        input["step_position"].as_i64().unwrap_or(0),
                         &model,
                         &outcome.value,
                     )
@@ -3266,7 +4056,7 @@ async fn execute_agent(st: &AppState, run_id: &str) -> Result<()> {
 fn agent_system_prompt(kind: &str) -> String {
     let guidance = match kind {
         "draft" | "followup" => {
-            "Write in the operator's voice. Never invent facts, metrics, names or claims that were not supplied."
+            "Write in the operator's voice, imitating the supplied style and using only the supplied offers, ICPs, proof points and send history. Never invent facts, metrics, names or claims that were not supplied. Return {\"subject\":\"...\",\"body\":\"...\",\"rationale\":\"...\"}."
         }
         "research" => {
             "Use only supplied facts and include source URLs. Say unknown when evidence is missing."
@@ -3279,6 +4069,259 @@ fn agent_system_prompt(kind: &str) -> String {
         "You are Maily's {} agent. Return strict JSON only. {}",
         kind, guidance
     )
+}
+
+/// The copy a step currently holds, as the agent's starting point: the campaign's own first
+/// touch for step 0, the follow-up step's own writing otherwise.
+async fn step_reference(db: &SqlitePool, campaign_id: &str, position: i64) -> Result<(String, String)> {
+    let row = if position == 0 {
+        sqlx::query("SELECT subject,body FROM campaigns WHERE id=?")
+            .bind(campaign_id)
+            .fetch_optional(db)
+            .await
+            .map_err(err)?
+    } else {
+        sqlx::query("SELECT subject_override,body_md FROM sequence_steps WHERE campaign_id=? AND position=? AND enabled=1")
+            .bind(campaign_id)
+            .bind(position)
+            .fetch_optional(db)
+            .await
+            .map_err(err)?
+    };
+    Ok(match row {
+        None => (String::new(), String::new()),
+        Some(row) => {
+            let subject = if position == 0 {
+                row.get::<Option<String>, _>("subject")
+            } else {
+                row.get::<Option<String>, _>("subject_override")
+            }
+            .unwrap_or_default();
+            let body = if position == 0 {
+                row.get::<Option<String>, _>("body")
+            } else {
+                row.get::<Option<String>, _>("body_md")
+            }
+            .unwrap_or_default();
+            (subject, body)
+        }
+    })
+}
+
+/// Writes per-lead drafts for a campaign's AI steps: the first touch when the campaign is set to
+/// write it, and every follow-up step flagged `ai_draft`. Each run is queued on the same path a
+/// hand-run agent takes, so its proposal lands in `email_drafts` for review and never sends.
+#[tauri::command]
+async fn generate_drafts(
+    state: State<'_, AppState>,
+    campaign_id: String,
+    step: Option<i64>,
+) -> Result<i64> {
+    let campaign = sqlx::query("SELECT kind,ai_write,workspace_id FROM campaigns WHERE id=?")
+        .bind(&campaign_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(err)?
+        .ok_or("Campaign not found")?;
+    if campaign.get::<String, _>("kind") != "campaign" {
+        return Err("Drafts are written for campaigns, not single emails".into());
+    }
+    let ai_write = campaign.get::<i64, _>("ai_write") != 0;
+
+    // Which steps to write: one when asked for, otherwise every step set to be written by an agent.
+    let mut positions: Vec<i64> = Vec::new();
+    match step {
+        Some(one) => positions.push(one.max(0)),
+        None => {
+            if ai_write {
+                positions.push(0);
+            }
+            let flagged: Vec<i64> = sqlx::query_scalar(
+                "SELECT position FROM sequence_steps WHERE campaign_id=? AND enabled=1 AND ai_draft=1 ORDER BY position",
+            )
+            .bind(&campaign_id)
+            .fetch_all(&state.db)
+            .await
+            .map_err(err)?;
+            positions.extend(flagged);
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    if positions.is_empty() {
+        return Err("No step is set to be written by an agent — turn it on in the sequence".into());
+    }
+
+    let mut queued = 0i64;
+    for position in positions {
+        let kind = if position == 0 { "draft" } else { "followup" };
+        let (ref_subject, ref_body) = step_reference(&state.db, &campaign_id, position).await?;
+        let agent_id = drafting_agent_for(&state.db, kind).await;
+        // A lead still to be written to, not suppressed, and without a draft already waiting on
+        // this step — so pressing the button twice does not pile up proposals.
+        let leads = sqlx::query("SELECT l.id,l.email,l.first_name,l.last_name,l.company,l.title,l.website,l.list_name,l.custom_fields FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id WHERE cl.campaign_id=? AND cl.state='queued' AND l.status='active' AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.email=l.email) AND NOT EXISTS(SELECT 1 FROM email_drafts d WHERE d.campaign_id=cl.campaign_id AND d.lead_id=cl.lead_id AND d.step_position=? AND d.state IN ('proposed','approved')) ORDER BY l.rowid")
+            .bind(&campaign_id)
+            .bind(position)
+            .fetch_all(&state.db)
+            .await
+            .map_err(err)?;
+        for lead in &leads {
+            let lead_id = lead.get::<String, _>("id");
+            let input = json!({
+                "lead_id": lead_id,
+                "step_position": position,
+                "goal": if position == 0 { "first touch" } else { "follow-up" },
+                "reference": { "subject": ref_subject, "body": ref_body },
+                "lead": {
+                    "first_name": lead.get::<Option<String>, _>("first_name"),
+                    "last_name": lead.get::<Option<String>, _>("last_name"),
+                    "company": lead.get::<Option<String>, _>("company"),
+                    "title": lead.get::<Option<String>, _>("title"),
+                    "website": lead.get::<Option<String>, _>("website"),
+                    "email": lead.get::<String, _>("email"),
+                    "list_name": lead.get::<String, _>("list_name"),
+                    "custom_fields": lead
+                        .get::<Option<String>, _>("custom_fields")
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .unwrap_or_else(|| json!({})),
+                },
+            });
+            run_agent_queued(
+                state.inner(),
+                kind,
+                "",
+                input,
+                None,
+                agent_id.as_deref(),
+                Some(&lead_id),
+                Some(&campaign_id),
+            )
+            .await?;
+            queued += 1;
+        }
+    }
+    Ok(queued)
+}
+
+/// Every draft filed for a campaign, step order, with just enough of the lead to review it.
+/// `state_filter` narrows to one state; absent or "all" shows everything.
+#[tauri::command]
+async fn list_email_drafts(
+    state: State<'_, AppState>,
+    campaign_id: String,
+    state_filter: Option<String>,
+) -> Result<Vec<Value>> {
+    let want = state_filter
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != "all");
+    let rows = sqlx::query("SELECT d.id,d.campaign_id,d.lead_id,d.step_position,d.subject,d.body,d.state,d.rationale,d.model,d.created_at,d.updated_at,d.approved_at,l.email,l.first_name,l.company FROM email_drafts d LEFT JOIN leads l ON l.id=d.lead_id WHERE d.campaign_id=? AND (? IS NULL OR d.state=?) ORDER BY d.step_position,d.created_at")
+        .bind(&campaign_id)
+        .bind(&want)
+        .bind(&want)
+        .fetch_all(&state.db)
+        .await
+        .map_err(err)?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>("id"),
+                "campaign_id": r.get::<String, _>("campaign_id"),
+                "lead_id": r.get::<String, _>("lead_id"),
+                "step_position": r.get::<i64, _>("step_position"),
+                "subject": r.get::<String, _>("subject"),
+                "body": r.get::<String, _>("body"),
+                "state": r.get::<String, _>("state"),
+                "rationale": r.get::<Option<String>, _>("rationale"),
+                "model": r.get::<Option<String>, _>("model"),
+                "created_at": r.get::<String, _>("created_at"),
+                "updated_at": r.get::<String, _>("updated_at"),
+                "approved_at": r.get::<Option<String>, _>("approved_at"),
+                "email": r.get::<Option<String>, _>("email"),
+                "first_name": r.get::<Option<String>, _>("first_name"),
+                "company": r.get::<Option<String>, _>("company"),
+            })
+        })
+        .collect())
+}
+
+/// A human approving an agent's proposal. Only a draft still awaiting review can be approved, so
+/// two clicks cannot both win.
+#[tauri::command]
+async fn approve_email_draft(state: State<'_, AppState>, id: String) -> Result<()> {
+    // A blank proposal is not something a person can approve; it would only be blocked on the
+    // way out, so the check belongs here where it can still be corrected.
+    let draft = sqlx::query("SELECT subject,body FROM email_drafts WHERE id=?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(err)?
+        .ok_or("That draft no longer exists")?;
+    if draft.get::<String, _>("subject").trim().is_empty()
+        || draft.get::<String, _>("body").trim().is_empty()
+    {
+        return Err("That draft has no subject or message".into());
+    }
+    let t = now();
+    let updated = sqlx::query(
+        "UPDATE email_drafts SET state='approved',approved_at=?,updated_at=? WHERE id=? AND state='proposed'",
+    )
+    .bind(&t)
+    .bind(&t)
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .map_err(err)?
+    .rows_affected();
+    if updated == 0 {
+        return Err("That draft is no longer waiting for review".into());
+    }
+    Ok(())
+}
+
+/// A human rejecting an agent's proposal. The row stays, marked rejected, so the record of what
+/// was proposed is not lost.
+#[tauri::command]
+async fn reject_email_draft(state: State<'_, AppState>, id: String) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE email_drafts SET state='rejected',updated_at=? WHERE id=? AND state IN ('proposed','approved')",
+    )
+    .bind(now())
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .map_err(err)?
+    .rows_affected();
+    if updated == 0 {
+        return Err("That draft is no longer waiting for review".into());
+    }
+    Ok(())
+}
+
+/// The editable pair of a draft, as the review panel sends it.
+#[derive(Deserialize)]
+struct DraftEdit {
+    id: String,
+    subject: Option<String>,
+    body: Option<String>,
+}
+
+/// A human correcting a proposal before approving it. Only a draft still reviewable can change.
+#[tauri::command]
+async fn update_email_draft(state: State<'_, AppState>, input: DraftEdit) -> Result<()> {
+    let updated = sqlx::query("UPDATE email_drafts SET subject=COALESCE(?,subject),body=COALESCE(?,body),updated_at=? WHERE id=? AND state IN ('proposed','approved')")
+        .bind(input.subject.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()))
+        .bind(input.body.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()))
+        .bind(now())
+        .bind(&input.id)
+        .execute(&state.db)
+        .await
+        .map_err(err)?
+        .rows_affected();
+    if updated == 0 {
+        return Err("That draft can no longer be edited".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3703,7 +4746,7 @@ async fn list_lead_lists(state: State<'_, AppState>) -> Result<Vec<Value>> {
 /// goes back to `active`, and `INSERT OR IGNORE` leaves already-sent leads alone.
 #[tauri::command]
 async fn launch_campaign(state: State<'_, AppState>, campaign_id: String) -> Result<usize> {
-    let c = sqlx::query("SELECT status,subject,body,list_name,workspace_id FROM campaigns WHERE id=?")
+    let c = sqlx::query("SELECT status,subject,body,list_name,workspace_id,personalized,first_source_index FROM campaigns WHERE id=?")
         .bind(&campaign_id)
         .fetch_optional(&state.db)
         .await
@@ -3716,7 +4759,10 @@ async fn launch_campaign(state: State<'_, AppState>, campaign_id: String) -> Res
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false)
     };
-    if !written("subject") || !written("body") {
+    if !written("subject")
+        || ((c.get::<i64, _>("personalized") == 0 || c.get::<i64, _>("first_source_index") <= 0)
+            && !written("body"))
+    {
         return Err("Give the first email a subject and a message before launching".into());
     }
     if c.get::<String, _>("status") == "active" {
@@ -3753,6 +4799,22 @@ async fn launch_campaign(state: State<'_, AppState>, campaign_id: String) -> Res
         .map_err(err)?
         .rows_affected()
     };
+    // A personalized campaign may have a blank cell for a lead. That step is not an error: the
+    // lead simply does not have it, so it moves on to the first email it does have. Later
+    // blank follow-ups are skipped the same way by `advance_step` after each send.
+    if c.get::<i64, _>("personalized") != 0 && c.get::<i64, _>("first_source_index") > 0 {
+        let missing_first: Vec<String> = sqlx::query_scalar(
+            "SELECT cl.lead_id FROM campaign_leads cl WHERE cl.campaign_id=? AND cl.state='queued' AND NOT EXISTS (SELECT 1 FROM lead_step_copy c WHERE c.campaign_id=cl.campaign_id AND c.lead_id=cl.lead_id AND c.source_index=?)",
+        )
+        .bind(&campaign_id)
+        .bind(c.get::<i64, _>("first_source_index"))
+        .fetch_all(&state.db)
+        .await
+        .map_err(err)?;
+        for lead_id in missing_first {
+            advance_step(&state.db, &campaign_id, &lead_id, 0).await?;
+        }
+    }
     // Split the audience across the subject lines, so an A/B test is decided up front rather
     // than by send order: a lead's variant is its position among the campaign's enrolments,
     // modulo the number of lines. Enrolment happened in the order the scheduler sends (by
@@ -3982,6 +5044,13 @@ async fn process_due(st: &AppState) -> Result<()> {
         let lead_id: String = due.get("lead_id");
         let step: i64 = due.get("step_position");
 
+        // The lead has no copy for the step it is sitting on (a blank CSV cell, or a step a
+        // re-import took away). Move it on instead of sending an empty email.
+        if !lead_has_step(&st.db, &campaign_id, &lead_id, step).await? {
+            advance_step(&st.db, &campaign_id, &lead_id, step).await?;
+            continue;
+        }
+
         // A follow-up goes out from the mailbox the first email did: the same reason the manual
         // send reads the same thing. A first touch is sent by the campaign's own account.
         let sender = first_touch_account(&st.db, &campaign_id, &lead_id, step)
@@ -4033,60 +5102,126 @@ async fn process_due(st: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// Moves a lead to the next enabled follow-up after `from_step`, or finishes the
-/// sequence when there is none left, reporting which of the two it did. The next step's
-/// wait is resolved here, so the due time is persisted and survives an app restart.
+/// Whether this lead brought copy for a personalized CSV column. A blank cell is a step the
+/// lead simply does not have: it is skipped, not sent empty.
+async fn lead_has_copy(
+    db: &SqlitePool,
+    campaign_id: &str,
+    lead_id: &str,
+    source_index: i64,
+) -> Result<bool> {
+    let found: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM lead_step_copy WHERE campaign_id=? AND lead_id=? AND source_index=?",
+    )
+    .bind(campaign_id)
+    .bind(lead_id)
+    .bind(source_index)
+    .fetch_one(db)
+    .await
+    .map_err(err)?;
+    Ok(found > 0)
+}
+
+/// Whether this lead has anything to send at this position. A shared step exists for everyone;
+/// a personalized step exists only for the leads whose CSV cell was written. Position 0 reads
+/// the campaign's first column.
+async fn lead_has_step(
+    db: &SqlitePool,
+    campaign_id: &str,
+    lead_id: &str,
+    position: i64,
+) -> Result<bool> {
+    if position <= 0 {
+        let campaign = sqlx::query("SELECT personalized,first_source_index FROM campaigns WHERE id=?")
+            .bind(campaign_id)
+            .fetch_optional(db)
+            .await
+            .map_err(err)?;
+        let Some(campaign) = campaign else {
+            return Ok(false);
+        };
+        if campaign.get::<i64, _>("personalized") == 0 {
+            return Ok(true);
+        }
+        return lead_has_copy(
+            db,
+            campaign_id,
+            lead_id,
+            campaign.get::<i64, _>("first_source_index"),
+        )
+        .await;
+    }
+    let source_index: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT source_index FROM sequence_steps WHERE campaign_id=? AND position=? AND enabled=1")
+            .bind(campaign_id)
+            .bind(position)
+            .fetch_optional(db)
+            .await
+            .map_err(err)?;
+    match source_index {
+        None => Ok(false),
+        Some(None) => Ok(true),
+        Some(Some(index)) => lead_has_copy(db, campaign_id, lead_id, index).await,
+    }
+}
+
+/// Moves a lead to the next enabled follow-up after `from_step` that it actually has copy for,
+/// or finishes the sequence when there is none left, reporting which of the two it did. The
+/// next step's wait is resolved here, so the due time is persisted and survives an app restart.
 async fn advance_step(
     db: &SqlitePool,
     campaign_id: &str,
     lead_id: &str,
     from_step: i64,
 ) -> Result<bool> {
-    let next = sqlx::query(
-        "SELECT position,delay_minutes,delay_days,send_date FROM sequence_steps WHERE campaign_id=? AND enabled=1 AND position>? ORDER BY position LIMIT 1",
+    let candidates = sqlx::query(
+        "SELECT position,delay_minutes,delay_days,send_date,source_index FROM sequence_steps WHERE campaign_id=? AND enabled=1 AND position>? ORDER BY position",
     )
     .bind(campaign_id)
     .bind(from_step)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await
     .map_err(err)?;
 
-    match next {
-        Some(step) => {
-            let position: i64 = step.get("position");
-            let delay: i64 = step.get("delay_minutes");
-            let days: Option<i64> = step.get("delay_days");
-            let send_date: Option<String> = step.get("send_date");
-            sqlx::query("UPDATE campaign_leads SET step_position=?,next_due_at=?,state='queued' WHERE campaign_id=? AND lead_id=?")
-                .bind(position)
-                .bind(step_due_at(delay, days.unwrap_or(0), send_date.as_deref()))
-                .bind(campaign_id)
-                .bind(lead_id)
-                .execute(db)
-                .await
-                .map_err(err)?;
-            campaign_event(
-                db,
-                "scheduled",
-                campaign_id,
-                Some(lead_id),
-                Some(position),
-                "Follow-up scheduled",
-                Some(json!({ "delay_minutes": delay })),
-            )
-            .await;
-            Ok(true)
+    // Walk past the steps this lead has no copy for — a blank CSV cell is a step that does not
+    // exist for that person — and stop at the first one it does have.
+    for step in &candidates {
+        if let Some(index) = step.get::<Option<i64>, _>("source_index") {
+            if !lead_has_copy(db, campaign_id, lead_id, index).await? {
+                continue;
+            }
         }
-        None => {
-            sqlx::query("UPDATE campaign_leads SET state='done',outcome='completed',next_due_at=NULL WHERE campaign_id=? AND lead_id=?")
-                .bind(campaign_id)
-                .bind(lead_id)
-                .execute(db)
-                .await
-                .map_err(err)?;
-            Ok(false)
-        }
+        let position: i64 = step.get("position");
+        let delay: i64 = step.get("delay_minutes");
+        let days: Option<i64> = step.get("delay_days");
+        let send_date: Option<String> = step.get("send_date");
+        sqlx::query("UPDATE campaign_leads SET step_position=?,next_due_at=?,state='queued' WHERE campaign_id=? AND lead_id=?")
+            .bind(position)
+            .bind(step_due_at(delay, days.unwrap_or(0), send_date.as_deref()))
+            .bind(campaign_id)
+            .bind(lead_id)
+            .execute(db)
+            .await
+            .map_err(err)?;
+        campaign_event(
+            db,
+            "scheduled",
+            campaign_id,
+            Some(lead_id),
+            Some(position),
+            "Follow-up scheduled",
+            Some(json!({ "delay_minutes": delay })),
+        )
+        .await;
+        return Ok(true);
     }
+    sqlx::query("UPDATE campaign_leads SET state='done',outcome='completed',next_due_at=NULL WHERE campaign_id=? AND lead_id=?")
+        .bind(campaign_id)
+        .bind(lead_id)
+        .execute(db)
+        .await
+        .map_err(err)?;
+    Ok(false)
 }
 
 /// Takes back on the leads that had finished a campaign, for the steps it has since grown:
@@ -4384,6 +5519,92 @@ fn render(text: &str, lead: &sqlx::sqlite::SqliteRow) -> String {
 /// lead's words. The substitution is escaped — the value lands inside markup.
 fn render_html(text: &str, lead: &sqlx::sqlite::SqliteRow) -> String {
     resolve_variables(text, &lead_lookup(lead), true)
+}
+
+/// The variables a message asks for that this lead has no value for and that carry no inline
+/// fallback. `resolve_variables` turns those into empty strings, so the evidence is gone by
+/// the time the rendered copy is checked — this reads the source instead.
+fn unresolved_variables(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                let inside = &after[..end];
+                let (key, fallback) = match inside.split_once('|') {
+                    Some((key, fallback)) => (key.trim(), Some(fallback.trim())),
+                    None => (inside.trim(), None),
+                };
+                if fallback.is_none()
+                    && lookup(key).filter(|value| !value.is_empty()).is_none()
+                    && !missing.iter().any(|seen| seen == key)
+                {
+                    missing.push(key.to_string());
+                }
+                rest = &after[end + 2..];
+            }
+            None => break,
+        }
+    }
+    missing
+}
+
+/// The last gate before a mail leaves: something to say, and nothing still asking for a
+/// variable. `Re:` is a legitimate subject for a follow-up answering an untitled thread.
+fn check_outgoing(subject: &str, text: &str, html: Option<&str>) -> Result<()> {
+    if subject.trim().is_empty() {
+        return Err("This email has no subject; send blocked".into());
+    }
+    let has_html = html.is_some_and(|value| !value.trim().is_empty());
+    if text.trim().is_empty() && !has_html {
+        return Err("This email has no message; send blocked".into());
+    }
+    let leftovers = [Some(subject), Some(text), html]
+        .into_iter()
+        .flatten()
+        .any(|value| value.contains("{{") || value.contains("}}"));
+    if leftovers {
+        return Err("This email still asks for a variable that has no value; send blocked".into());
+    }
+    Ok(())
+}
+
+/// Stops one lead at a step that would go out blank or still asking for a variable. The lead
+/// is flagged, its enrolment is paused with the reason, and the campaign's history records it;
+/// without the pause the row would stay queued and the campaign could mark itself complete.
+async fn block_lead_send(
+    db: &SqlitePool,
+    campaign: &str,
+    lead_id: &str,
+    step: i64,
+    reason: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE leads SET status='needs_attention',updated_at=? WHERE id=?")
+        .bind(now())
+        .bind(lead_id)
+        .execute(db)
+        .await
+        .map_err(err)?;
+    sqlx::query("UPDATE campaign_leads SET state='paused',last_error=? WHERE campaign_id=? AND lead_id=? AND state IN ('queued','sending')")
+        .bind(reason)
+        .bind(campaign)
+        .bind(lead_id)
+        .execute(db)
+        .await
+        .map_err(err)?;
+    log(db, "warn", "send_blocked", lead_id).await;
+    campaign_event(
+        db,
+        "skipped",
+        campaign,
+        Some(lead_id),
+        Some(step),
+        reason,
+        Some(json!({ "reason": "blank_or_unresolved" })),
+    )
+    .await;
+    Ok(())
 }
 
 /// What a message may ask a lead for: its own columns first, then every header the import
@@ -4964,12 +6185,13 @@ async fn send_job(st: &AppState, jid: &str, payload: &str) -> Result<Option<Stri
     // The message source. It is always a stored copy: a single's step, a campaign's step,
     // and a campaign's first touch all carry their own message. No template is read here,
     // which is what stops an edit to one from changing what goes out.
-    let (subject_source, markdown_source, body, html_source, step_id): (
+    let (subject_source, markdown_source, body, html_source, step_id, source_index): (
         String,
         Option<String>,
         String,
         Option<String>,
         Option<String>,
+        Option<i64>,
     ) = if kind == "single" {
             let row = sqlx::query("SELECT id,body_md,body_html,body_text,subject_override FROM sequence_steps WHERE campaign_id=? AND position=? AND enabled=1")
                 .bind(campaign)
@@ -5016,20 +6238,29 @@ async fn send_job(st: &AppState, jid: &str, payload: &str) -> Result<Option<Stri
                 text,
                 html,
                 Some(row.get::<String, _>("id")),
+                None,
             )
         } else if step == 0 {
             // The campaign's first touch: the copy taken when it was set up.
-            let source = sqlx::query("SELECT subject,body FROM campaigns WHERE id=?")
+            let source = sqlx::query("SELECT subject,body,personalized,first_source_index FROM campaigns WHERE id=?")
                 .bind(campaign)
                 .fetch_optional(&st.db)
                 .await
                 .map_err(err)?
                 .ok_or("Campaign not found")?;
+            let personalized = source.get::<i64, _>("personalized") != 0;
+            let first_index = source.get::<i64, _>("first_source_index");
+            // Zero means the first email is written here (or copied from a template); a
+            // positive index means it comes from that CSV column, per lead.
+            let per_lead_first = personalized && first_index > 0;
             let body = source
                 .get::<Option<String>, _>("body")
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
-                .ok_or("This campaign has no first message yet")?;
+                .unwrap_or_default();
+            if body.is_empty() && !per_lead_first {
+                return Err("This campaign has no first message yet".into());
+            }
             // The campaign's own subject is the fallback; when the audience was split, this
             // lead's line is the one its variant points at. Selection happens before the
             // variables are resolved, so each line interpolates like any other.
@@ -5060,12 +6291,12 @@ async fn send_job(st: &AppState, jid: &str, payload: &str) -> Result<Option<Stri
                 .unwrap_or(fallback),
                 None => fallback,
             };
-            (subject, None, body, None, None)
+            (subject, None, body, None, None, per_lead_first.then_some(first_index))
         } else {
             // A campaign follow-up carries its own copy too, so this is a plain read. It
             // deliberately hands back no step id: this row is shared by every lead in the
             // campaign, and one lead replying must not cancel the step for the rest.
-            let row = sqlx::query("SELECT subject_override,body_md,body_html,body_text FROM sequence_steps WHERE campaign_id=? AND position=? AND enabled=1")
+            let row = sqlx::query("SELECT subject_override,body_md,body_html,body_text,source_index FROM sequence_steps WHERE campaign_id=? AND position=? AND enabled=1")
                 .bind(campaign)
                 .bind(step)
                 .fetch_optional(&st.db)
@@ -5102,8 +6333,25 @@ async fn send_job(st: &AppState, jid: &str, payload: &str) -> Result<Option<Stri
                 .flatten()
                 .unwrap_or_default(),
             };
-            (subject, markdown, text, html, None)
+            (subject, markdown, text, html, None, row.get::<Option<i64>, _>("source_index"))
         };
+
+    // An approved agent draft is what this lead is sent, in place of the step's shared copy; a
+    // step set to be written by an agent with no approved draft blocks the send and flags the
+    // lead. Everything below is the send, whatever the copy's source.
+    let outgoing = outgoing_copy(
+        &st.db,
+        &kind,
+        campaign,
+        lead_id,
+        step,
+        source_index,
+        (subject_source, markdown_source, body, html_source),
+    )
+    .await?;
+    let draft_id = outgoing.draft_id;
+    let (subject_source, markdown_source, body, html_source) =
+        (outgoing.subject, outgoing.markdown, outgoing.body, outgoing.html);
 
     // The guard for a single, evaluated in one transaction right before the send, so a
     // reply or a suppression that landed since the last tick can never be overtaken. A
@@ -5224,6 +6472,30 @@ async fn send_job(st: &AppState, jid: &str, payload: &str) -> Result<Option<Stri
     let provider = a.get::<String, _>("provider");
     let from = a.get::<String, _>("email");
     let to = lead.get::<String, _>("email");
+    // A shared template can ask for a value this lead does not have; that would render blank,
+    // so it is caught on the source before the substitution erases the evidence. A per-lead
+    // copy arrives already rendered, so its two halves are already what will be sent.
+    let lookup = lead_lookup(&lead);
+    let mut missing = unresolved_variables(&subject_source, &lookup);
+    for source in [Some(body.as_str()), html_source.as_deref()].into_iter().flatten() {
+        for key in unresolved_variables(source, &lookup) {
+            if !missing.iter().any(|seen| seen == &key) {
+                missing.push(key);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let reason = format!(
+            "Missing {}; send blocked",
+            missing
+                .iter()
+                .map(|key| format!("{{{{{key}}}}}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        block_lead_send(&st.db, campaign, lead_id, step, &reason).await?;
+        return Err(reason);
+    }
     let subject = render(&subject_source, &lead);
     // A template's body still resolves its variables against the lead; a single's step
     // arrived already rendered, so this is a no-op for it.
@@ -5232,24 +6504,23 @@ async fn send_job(st: &AppState, jid: &str, payload: &str) -> Result<Option<Stri
     // goes to every lead; this is where they become this lead's words. A single's step
     // arrived resolved already, which resolves to itself.
     let html = html_source.as_deref().map(|html| render_html(html, &lead));
-    // Never send a literal placeholder: block the send and flag the lead for review.
-    if subject.contains("{{")
-        || body.contains("{{")
-        || html.as_deref().is_some_and(|html| html.contains("{{"))
-    {
-        sqlx::query("UPDATE leads SET status='needs_attention',updated_at=? WHERE id=?")
-            .bind(now())
-            .bind(lead_id)
-            .execute(&st.db)
-            .await
-            .map_err(err)?;
-        log(&st.db, "warn", "template_variable_missing", lead_id).await;
-        return Err("Template has unresolved variables; send blocked and lead flagged".into());
+    // Nothing goes out empty and nothing goes out still asking for a variable.
+    if let Err(reason) = check_outgoing(&subject, &body, html.as_deref()) {
+        block_lead_send(&st.db, campaign, lead_id, step, &reason).await?;
+        return Err(reason);
     }
-    // A follow-up answers the first email, so it wears that email's subject with one `Re:` —
-    // never two, and never a variant line of its own. A first touch wears what it was written
-    // with, unchanged.
-    let subject = if step > 0 {
+    // A follow-up answers the first email it can find. A lead whose first step was skipped has
+    // nothing to answer, so its first real email still goes out as a first email: no `Re:`.
+    let has_prior: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM send_logs WHERE campaign_id=? AND lead_id=? AND step_position<?",
+    )
+    .bind(campaign)
+    .bind(lead_id)
+    .bind(step)
+    .fetch_one(&st.db)
+    .await
+    .map_err(err)?;
+    let subject = if step > 0 && has_prior > 0 {
         reply_subject(&subject)
     } else {
         subject
@@ -5378,6 +6649,16 @@ async fn send_job(st: &AppState, jid: &str, payload: &str) -> Result<Option<Stri
         .execute(&st.db)
         .await
         .map_err(err)?;
+    // An approved draft that just went out is spent: marking it sent keeps it out of the review
+    // queue and out of the way of the next draft filed for this lead and step.
+    if let Some(draft_id) = &draft_id {
+        sqlx::query("UPDATE email_drafts SET state='sent',updated_at=? WHERE id=?")
+            .bind(now())
+            .bind(draft_id)
+            .execute(&st.db)
+            .await
+            .ok();
+    }
     // The step is away: it is no longer pending, so the guard cannot re-send it.
     if let Some(step_id) = &step_id {
         sqlx::query("UPDATE sequence_steps SET status='sent',sent_at=?,skip_reason=NULL WHERE id=?")
@@ -5658,6 +6939,9 @@ async fn send_message(state: State<'_, AppState>, input: MessageInput) -> Result
     let original = reply
         .as_ref()
         .and_then(|row| row.get::<Option<String>, _>("provider_message_id"));
+    // A hand-written message obeys the same gate as a campaign: nothing empty, nothing still
+    // asking for a variable that was never filled in.
+    check_outgoing(&subject, &text, (!html.is_empty()).then_some(html.as_str()))?;
     let mail = Mail {
         from: &from,
         to: &to,
@@ -8964,6 +10248,9 @@ fn main() {
             delete_template,
             save_campaign,
             save_steps,
+            import_sequence_campaign,
+            lead_schedule,
+            update_lead_step_copy,
             list_campaigns,
             campaign_detail,
             duplicate_campaign,
@@ -8992,6 +10279,12 @@ fn main() {
             save_agent,
             delete_agent,
             analyze_style,
+            generate_drafts,
+            list_email_drafts,
+            approve_email_draft,
+            reject_email_draft,
+            update_email_draft,
+            send_history,
             save_openrouter_key,
             openrouter_key_status,
             reveal_openrouter_key,
@@ -9043,6 +10336,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `resolve_variables` erases a missing variable by turning it into an empty string, so
+    /// the only place it can still be seen is the source. This is what the send gate reads.
+    #[test]
+    fn a_variable_with_no_value_and_no_fallback_is_missing() {
+        let lookup = |key: &str| match key {
+            "first_name" => Some("Ada".to_string()),
+            "company" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            unresolved_variables("Hi {{first_name}}", &lookup),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            unresolved_variables("Hi {{company}}", &lookup),
+            vec!["company".to_string()]
+        );
+        assert_eq!(
+            unresolved_variables("Hi {{company|there}}", &lookup),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            unresolved_variables("Hi {{unknown}}", &lookup),
+            vec!["unknown".to_string()]
+        );
+    }
+
+    /// The last gate: a follow-up may legitimately answer as `Re:`, but nothing empty or still
+    /// asking for a variable gets past it.
+    #[test]
+    fn a_blank_or_braced_email_is_blocked() {
+        assert!(check_outgoing("Re: ok", "body", None).is_ok());
+        assert!(check_outgoing("subject", "", Some("<p>hi</p>")).is_ok());
+        assert!(check_outgoing("", "body", None).is_err());
+        assert!(check_outgoing("subject", "   ", None).is_err());
+        assert!(check_outgoing("subject", "hi {{name}}", None).is_err());
+    }
 
     /// A message with one id it answers and, when given, the chain of ids behind it.
     fn mail<'a>(subject: &'a str, reference: Option<&'a str>) -> Mail<'a> {
@@ -9376,6 +10707,219 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    /// A blank CSV cell is one step that lead does not have: the sequence walks past it and
+    /// finishes when nothing is left, rather than sending an empty email.
+    #[tokio::test]
+    async fn a_blank_step_is_skipped_for_that_lead() {
+        let pool = schema().await;
+        let (campaign, lead) = a_campaign(&pool, "queued").await;
+        sqlx::query("UPDATE campaigns SET personalized=1,first_source_index=1 WHERE id=?")
+            .bind(&campaign)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,body_md,enabled,source_index) VALUES(?,?,1,60,'',1,2)")
+            .bind(id())
+            .bind(&campaign)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,body_md,enabled,source_index) VALUES(?,?,2,60,'',1,3)")
+            .bind(id())
+            .bind(&campaign)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The lead brought `email_2` but not `email_3`.
+        sqlx::query("INSERT INTO lead_step_copy(campaign_id,lead_id,source_index,body_md,body_html,body_text,created_at,updated_at) VALUES(?,?,2,'Hi','<p>Hi</p>','Hi',?,?)")
+            .bind(&campaign)
+            .bind(&lead)
+            .bind(now())
+            .bind(now())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(advance_step(&pool, &campaign, &lead, 0).await.unwrap());
+        let at: i64 =
+            sqlx::query_scalar("SELECT step_position FROM campaign_leads WHERE campaign_id=? AND lead_id=?")
+                .bind(&campaign)
+                .bind(&lead)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(at, 1);
+
+        // Position 2 has no copy for this lead, so there is nothing after it to schedule.
+        assert!(!advance_step(&pool, &campaign, &lead, 1).await.unwrap());
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM campaign_leads WHERE campaign_id=? AND lead_id=?")
+                .bind(&campaign)
+                .bind(&lead)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "done");
+    }
+
+    /// An agent's proposal is filed against the exact lead and step it was written for, so the
+    /// sender can find it and the review queue can group it.
+    #[tokio::test]
+    async fn a_draft_records_the_step_it_was_written_for() {
+        let pool = schema().await;
+        let (campaign, lead) = a_campaign(&pool, "queued").await;
+        let value = json!({"subject": "Hi", "body": "Body", "rationale": "why"});
+        file_draft(&pool, "run-1", None, &campaign, &lead, None, 2, "ollama:test", &value).await;
+        let (step, state): (i64, String) =
+            sqlx::query_as("SELECT step_position,state FROM email_drafts WHERE campaign_id=? AND lead_id=?")
+                .bind(&campaign)
+                .bind(&lead)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(step, 2);
+        assert_eq!(state, "proposed");
+    }
+
+    /// A step nothing flags sends its own copy — no agent, no draft.
+    #[tokio::test]
+    async fn a_plain_step_sends_the_step_copy() {
+        let pool = schema().await;
+        let (campaign, lead) = a_campaign(&pool, "queued").await;
+        let out = outgoing_copy(
+            &pool,
+            "campaign",
+            &campaign,
+            &lead,
+            0,
+            None,
+            ("subj".into(), None, "body".into(), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.subject, "subj");
+        assert_eq!(out.body, "body");
+        assert!(out.draft_id.is_none());
+    }
+
+    /// An imported, per-lead body outranks the step's shared copy, and the campaign subject is
+    /// still what the first email wears.
+    #[tokio::test]
+    async fn a_personalized_copy_overrides_the_shared_step() {
+        let pool = schema().await;
+        let (campaign, lead) = a_campaign(&pool, "queued").await;
+        sqlx::query("INSERT INTO lead_step_copy(campaign_id,lead_id,source_index,body_md,body_html,body_text,created_at,updated_at) VALUES(?,?,1,'Lead md','<p>Lead html</p>','Lead text',?,?)")
+            .bind(&campaign)
+            .bind(&lead)
+            .bind(now())
+            .bind(now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let out = outgoing_copy(
+            &pool,
+            "campaign",
+            &campaign,
+            &lead,
+            0,
+            Some(1),
+            ("Shared subj".into(), None, "Shared body".into(), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.subject, "Shared subj");
+        assert_eq!(out.body, "Lead text");
+        assert_eq!(out.markdown.as_deref(), Some("Lead md"));
+        assert_eq!(out.html.as_deref(), Some("<p>Lead html</p>"));
+    }
+
+    /// An approved draft is what sends, in place of the step's own copy.
+    #[tokio::test]
+    async fn an_approved_draft_overrides_the_step_copy() {
+        let pool = schema().await;
+        let (campaign, lead) = a_campaign(&pool, "queued").await;
+        let draft = id();
+        sqlx::query("INSERT INTO email_drafts(id,campaign_id,lead_id,step_position,subject,body,state,created_at,updated_at,approved_at) VALUES(?,?,?,0,'Agent subject','Agent body','approved',?,?,?)")
+            .bind(&draft)
+            .bind(&campaign)
+            .bind(&lead)
+            .bind(now())
+            .bind(now())
+            .bind(now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let out = outgoing_copy(
+            &pool,
+            "campaign",
+            &campaign,
+            &lead,
+            0,
+            None,
+            ("step subj".into(), None, "step body".into(), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.subject, "Agent subject");
+        assert_eq!(out.body, "Agent body");
+        assert_eq!(out.draft_id.as_deref(), Some(draft.as_str()));
+    }
+
+    /// A first touch set to be written by an agent, with nothing approved, blocks the send and
+    /// flags the lead rather than letting the shared copy go out unapproved.
+    #[tokio::test]
+    async fn a_missing_first_touch_draft_blocks_and_flags() {
+        let pool = schema().await;
+        let (campaign, lead) = a_campaign(&pool, "queued").await;
+        sqlx::query("UPDATE campaigns SET ai_write=1 WHERE id=?")
+            .bind(&campaign)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = outgoing_copy(
+            &pool,
+            "campaign",
+            &campaign,
+            &lead,
+            0,
+            None,
+            ("subj".into(), None, "body".into(), None),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("approve a draft"), "{err}");
+        let status: String = sqlx::query_scalar("SELECT status FROM leads WHERE id=?")
+            .bind(&lead)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "needs_attention");
+    }
+
+    /// A follow-up flagged `ai_draft` obeys the same rule: no approved draft, no send.
+    #[tokio::test]
+    async fn a_missing_followup_draft_blocks() {
+        let pool = schema().await;
+        let (campaign, lead) = a_campaign(&pool, "queued").await;
+        sqlx::query("INSERT INTO sequence_steps(id,campaign_id,position,delay_minutes,body_md,ai_draft,enabled) VALUES(?,?,1,0,'ok',1,1)")
+            .bind(id())
+            .bind(&campaign)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let out = outgoing_copy(
+            &pool,
+            "campaign",
+            &campaign,
+            &lead,
+            1,
+            None,
+            ("s".into(), None, "b".into(), None),
+        )
+        .await;
+        assert!(out.is_err());
     }
 
     /// How many rows a table holds for one workspace.

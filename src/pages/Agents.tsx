@@ -1,6 +1,6 @@
 import { Bot, Pencil, Plus, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { analyzeStyle, listAgentRuns } from "../lib/api";
+import { analyzeStyle, listAgentRuns, sendHistory } from "../lib/api";
 import { agentKindLabel, usageLabel, whenLabel } from "../lib/agents";
 import type { AgentDef, AgentRun } from "../lib/types";
 import { Badge } from "../ui/Badge";
@@ -18,6 +18,7 @@ type AgentsProps = {
 
 export function Agents({ agents, open, onEdit, tell }: AgentsProps) {
   const [runs, setRuns] = useState<AgentRun[]>([]);
+  const [history, setHistory] = useState("");
   const [busy, setBusy] = useState(false);
 
   const loadRuns = useCallback(() => {
@@ -26,22 +27,30 @@ export function Agents({ agents, open, onEdit, tell }: AgentsProps) {
       .catch(() => {});
   }, []);
 
+  const loadHistory = useCallback(() => {
+    sendHistory()
+      .then(setHistory)
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     loadRuns();
+    loadHistory();
     const timer = setInterval(loadRuns, 4000);
     return () => clearInterval(timer);
-  }, [loadRuns]);
+  }, [loadRuns, loadHistory]);
 
   const learnStyle = async () => {
     setBusy(true);
     try {
       await analyzeStyle();
-      tell("Style profile written to the knowledge base");
+      tell("Style, offers, ICPs and proof points written to the knowledge base");
     } catch (e) {
       tell(String(e));
     } finally {
       setBusy(false);
       loadRuns();
+      loadHistory();
     }
   };
 
@@ -53,7 +62,7 @@ export function Agents({ agents, open, onEdit, tell }: AgentsProps) {
         tools={
           <Button variant="secondary" onClick={learnStyle} disabled={busy}>
             <Sparkles />
-            {busy ? "Analysing…" : "Learn my style"}
+            {busy ? "Analysing…" : "Learn my writing"}
           </Button>
         }
         action={
@@ -118,6 +127,23 @@ export function Agents({ agents, open, onEdit, tell }: AgentsProps) {
         ) : (
           <Card className="emptycard">
             <p className="muted">Nothing has run yet.</p>
+          </Card>
+        )}
+      </section>
+
+      <section className="sheet">
+        <div className="sectiontitle">
+          <h2>Send history</h2>
+          <span>Added to every agent run — who was written to, and what was sent</span>
+        </div>
+        {history.trim() ? (
+          <pre className="promptpreview">{history}</pre>
+        ) : (
+          <Card className="emptycard">
+            <p className="muted">
+              Nothing sent yet. Once emails go out, the drafter reads this — who you wrote to and
+              what you said — so its writing follows your history.
+            </p>
           </Card>
         )}
       </section>

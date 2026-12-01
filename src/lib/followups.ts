@@ -67,12 +67,49 @@ export function heldWhy(campaignStatus: string): string {
   }
 }
 
+/** When the scheduler will actually take each waiting row. `scheduled_at` is a row's due
+ *  time; a campaign sends one email at a time, so a row's real moment is its place in the
+ *  queue multiplied by the pace. Settled rows are not in the queue and do not take a slot. */
+export function projectedSendTimes(
+  rows: CampaignFollowupRow[],
+  pace: {
+    now: number;
+    intervalMinutes: number;
+    lastSentAt?: string | null;
+    startsAt?: string | null;
+  }
+): Map<string, number> {
+  const interval = Math.max(0, pace.intervalMinutes) * 60_000;
+  const start = pace.startsAt ? Date.parse(pace.startsAt) : Number.NaN;
+  const last = pace.lastSentAt ? Date.parse(pace.lastSentAt) : Number.NaN;
+  let slot = Math.max(
+    pace.now,
+    Number.isFinite(start) ? start : 0,
+    Number.isFinite(last) ? last + interval : 0
+  );
+  const projected = new Map<string, number>();
+  for (const row of rows) {
+    if (followupStatus(row) !== "Scheduled") continue;
+    const due = row.scheduled_at ? Date.parse(row.scheduled_at) : pace.now;
+    const at = Math.max(Number.isFinite(due) ? due : pace.now, slot);
+    projected.set(row.lead_id, at);
+    slot = at + interval;
+  }
+  return projected;
+}
+
 /** How far off a moment is, coarsely, against the clock the page is drawn with: "in 3h 12m",
  *  "now", and, once it has passed, what that actually means — which is the campaign's business
  *  rather than the row's. A row with no stored time is due now, which is what the scheduler
- *  reads it as. */
-export function dueText(row: CampaignFollowupRow, now: number, pace: QueuePace): string {
-  const seconds = row.scheduled_at ? (Date.parse(row.scheduled_at) - now) / 1000 : 0;
+ *  reads it as. `at` is the projected send instant, when the caller has worked it out. */
+export function dueText(
+  row: CampaignFollowupRow,
+  now: number,
+  pace: QueuePace,
+  at?: number | null
+): string {
+  const moment = at ?? (row.scheduled_at ? Date.parse(row.scheduled_at) : now);
+  const seconds = (moment - now) / 1000;
   if (!Number.isFinite(seconds) || Math.abs(seconds) < 60) return "now";
   const minutes = Math.abs(Math.round(seconds / 60));
   let distance: string;

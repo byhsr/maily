@@ -21,6 +21,14 @@ export type Campaign = {
   scheduled_at?: string | null;
   /** This campaign's own daily ceiling, on top of the account limits. */
   daily_cap?: number | null;
+  /** Whether the first touch is written per lead by an agent rather than sent as-is. */
+  ai_write?: boolean;
+  /** Emails written per lead (the CSV's `email_1`, `email_2`…) rather than one shared copy. */
+  personalized?: boolean;
+  /** The CSV column a personalized campaign's first email comes from (`email_1` is 1). */
+  first_source_index?: number | null;
+  /** The CSV columns a personalized step's body can be taken from, in sheet order. */
+  sequence_headers?: SequenceHeaderMap[] | null;
   last_sent_at?: string;
   leads: number;
   sent: number;
@@ -168,6 +176,32 @@ export type CampaignStep = {
   delay_minutes: number;
   /** 'YYYY-MM-DD'; when set it overrides the delay. */
   send_date?: string | null;
+  /** Whether this follow-up is written per lead by an agent rather than sent as-is. */
+  ai_draft?: boolean;
+  /** The CSV column its per-lead copy comes from (`email_2` is 2). Null means a shared step
+   *  whose own body goes to everyone. */
+  source_index?: number | null;
+};
+
+/** One agent-written email, staged for review before it can send. A proposal is per lead
+ *  and per step; only an approved one is what the sender uses. */
+export type EmailDraft = {
+  id: string;
+  campaign_id: string;
+  lead_id: string;
+  /** 0 is the first touch, 1 the first follow-up, and so on. */
+  step_position: number;
+  subject: string;
+  body: string;
+  state: "proposed" | "approved" | "rejected" | "sent" | "failed";
+  rationale?: string | null;
+  model?: string | null;
+  created_at: string;
+  updated_at: string;
+  approved_at?: string | null;
+  email?: string | null;
+  first_name?: string | null;
+  company?: string | null;
 };
 
 /** How one first-touch subject line is doing when a campaign's audience is split. */
@@ -247,6 +281,91 @@ export type Lead = {
 export type LeadList = {
   name: string;
   count: number;
+};
+
+/** One written-email column of an imported sheet: the number and the sheet's own heading. */
+export type SequenceHeaderMap = { source_index: number; header: string };
+
+/** One step of a personalized import: where it sits, which CSV column feeds it, and its wait. */
+export type SequenceImportStep = {
+  position: number;
+  source_index: number;
+  delay_minutes: number;
+  /** The sheet's own header, so the sequence editor can offer it by name. */
+  header: string;
+};
+
+/** One lead's rendered copy of one step, made by the composer before it is stored. */
+export type SequenceImportCopy = {
+  position: number;
+  body_md: string;
+  body_html: string;
+  body_text: string;
+};
+
+export type SequenceImportRow = {
+  email: string;
+  first_name?: string;
+  last_name?: string;
+  company?: string;
+  title?: string;
+  custom_fields: Record<string, unknown>;
+  copies: SequenceImportCopy[];
+};
+
+export type SequenceImportInput = {
+  campaign_id?: string;
+  name: string;
+  list_name: string;
+  subject: string;
+  days_between: number;
+  steps: SequenceImportStep[];
+  rows: SequenceImportRow[];
+};
+
+export type SequenceImportResult = {
+  campaign_id: string;
+  imported: number;
+  skipped: { email: string; reason: string }[];
+  /** Blank or unresolved cells that were left out; the lead still imported. */
+  skipped_steps: { email: string; position: number; reason: string }[];
+  /** The list the import wrote to, so the campaign page can point at it at once. */
+  list_name: string;
+};
+
+/** One step in a lead's schedule, with the copy that will actually go out. */
+export type LeadScheduleStep = {
+  position: number;
+  source_index?: number | null;
+  personalized: boolean;
+  /** False when the CSV cell was blank: this step is skipped for this lead. */
+  has_copy: boolean;
+  sent: boolean;
+  /** The sequence has already moved past this step for this lead. */
+  passed: boolean;
+  due_at?: string | null;
+  body_md?: string | null;
+  body_html?: string | null;
+  body_text?: string | null;
+};
+
+/** A lead's whole schedule, as the per-lead editor loads it. */
+export type LeadSchedule = {
+  lead: {
+    id: string;
+    email: string;
+    first_name?: string | null;
+    last_name?: string | null;
+    company?: string | null;
+    title?: string | null;
+    website?: string | null;
+    list_name: string;
+    status: string;
+    custom_fields: Record<string, unknown>;
+  };
+  state: string;
+  current_step: number;
+  steps: LeadScheduleStep[];
 };
 
 /** An entry in the OpenRouter catalog, cached by the backend. */

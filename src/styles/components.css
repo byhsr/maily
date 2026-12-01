@@ -5034,3 +5034,111 @@ input[type="radio"]:checked {
     position: static;
   }
 }
+
+/* ---- Agent-written drafts: the toggle that asks for one, and the review cards ---- */
+.aitoggle {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  margin-top: var(--s2);
+}
+
+.aitoggle .checkbox {
+  margin-top: 1px;
+}
+
+.aitoggle b {
+  display: block;
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.aitoggle small {
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+
+.stepai {
+  margin-top: var(--s3);
+}
+
+.draftbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  margin: var(--s4) 0 var(--s3);
+}
+
+.draftlist {
+  gap: var(--s3);
+}
+
+.draftcard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding: var(--s4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-card);
+}
+
+.drafthead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.draftwho b {
+  display: block;
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.draftwho small {
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+}
+
+.draftfield {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.draftfield > span {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+
+.draftbody {
+  min-height: 120px;
+  resize: vertical;
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-input);
+  background: var(--bg-input);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-13);
+  line-height: 1.55;
+}
+
+.draftbody:focus {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+.draftwhy {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+
+.draftactions {
+  display: flex;
+  gap: var(--s2);
+}

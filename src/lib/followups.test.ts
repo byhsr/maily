@@ -21,6 +21,7 @@ import {
   pageText,
   percentText,
   progressText,
+  projectedSendTimes,
   sendBlockedReason,
   stepFilters,
   stepLabel,
@@ -43,6 +44,52 @@ function row(over: Partial<CampaignFollowupRow> = {}): CampaignFollowupRow {
     ...over,
   };
 }
+
+describe("when the queue will actually send", () => {
+  it("paces the rows by the interval instead of their stored due time", () => {
+    const rows = [
+      row({ lead_id: "a", scheduled_at: at(0) }),
+      row({ lead_id: "b", scheduled_at: at(0) }),
+      row({ lead_id: "c", scheduled_at: at(0) }),
+    ];
+    const projected = projectedSendTimes(rows, {
+      now: NOW,
+      intervalMinutes: 5,
+      lastSentAt: null,
+      startsAt: null,
+    });
+    expect(projected.get("a")).toBe(NOW);
+    expect(projected.get("b")).toBe(NOW + 5 * 60_000);
+    expect(projected.get("c")).toBe(NOW + 10 * 60_000);
+  });
+
+  it("starts from the campaign start and the last send", () => {
+    const projected = projectedSendTimes([row({ lead_id: "a", scheduled_at: at(-60) })], {
+      now: NOW,
+      intervalMinutes: 5,
+      lastSentAt: at(-2),
+      startsAt: null,
+    });
+    // The last send was two minutes ago, so the next slot is three minutes out.
+    expect(projected.get("a")).toBe(NOW + 3 * 60_000);
+  });
+
+  it("does not let a settled row take a slot", () => {
+    const rows = [
+      row({ lead_id: "a", scheduled_at: at(0) }),
+      row({ lead_id: "b", state: "done", scheduled_at: at(0) }),
+      row({ lead_id: "c", scheduled_at: at(0) }),
+    ];
+    const projected = projectedSendTimes(rows, {
+      now: NOW,
+      intervalMinutes: 5,
+      lastSentAt: null,
+      startsAt: null,
+    });
+    expect(projected.has("b")).toBe(false);
+    expect(projected.get("c")).toBe(NOW + 5 * 60_000);
+  });
+});
 
 describe("what a follow-up row reads as", () => {
   it("names a step the way the funnel and the leads table do", () => {

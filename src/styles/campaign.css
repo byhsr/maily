@@ -927,6 +927,26 @@
   font-size: var(--fs-xs);
 }
 
+/* The steps an email_1/email_2 sheet maps to, and the rows that will not be imported. */
+.seqsteps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+
+.seqproblems {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: var(--fs-xs);
+}
+
+.seqproblems ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
 /* The account health dot the Select draws, in the two states that matter. */
 .dot-good {
   background: var(--success);
