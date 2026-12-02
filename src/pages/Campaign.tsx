@@ -22,6 +22,7 @@ import {
   campaignFollowupSendNow,
   campaignFollowups,
   campaignLeadAction,
+  cancelAllScheduled,
   deleteCampaign,
   duplicateCampaign,
   exportCampaignCsv,
@@ -414,6 +415,8 @@ export function Campaign({
   const [rowError, setRowError] = useState<{ lead_id: string; message: string } | null>(null);
   /** The row whose Send now confirmation is open. */
   const [confirmingSend, setConfirmingSend] = useState<CampaignFollowupRow | null>(null);
+  /** The confirmation for cancelling every send still waiting on this campaign. */
+  const [cancellingAll, setCancellingAll] = useState(false);
   /** The list's own reading of the audience: by email, by what each lead is doing, a page at
    *  a time. Separate from the setup tab's search, which is there to pick leads to act on. */
   const [listQuery, setListQuery] = useState("");
@@ -464,6 +467,9 @@ export function Campaign({
     const at = projected.get(leadId);
     return at ? new Date(at).toISOString() : null;
   };
+  /** Whether anything is still waiting on a send, even on a campaign already paused. */
+  const hasScheduled =
+    followups?.rows.some((row) => followupStatus(row) === "Scheduled") ?? false;
   /** The moment a row will really go out: the paced slot while the campaign is sending, the
    *  stored due time when it is held (the projection is a "if it resumed now" answer). */
   const shownAt = (leadId: string, stored?: string | null) =>
@@ -919,6 +925,18 @@ export function Campaign({
       tell("Campaign paused");
     });
 
+  /** Park every lead still waiting and pause the campaign; sent mail is left alone. */
+  const cancelScheduled = () =>
+    run("cancel-all", async () => {
+      await persist();
+      const count = await cancelAllScheduled(campaign.id);
+      tell(
+        count === 0
+          ? "Nothing was scheduled"
+          : `${count} scheduled send${count === 1 ? "" : "s"} cancelled`
+      );
+    });
+
   const duplicate = () =>
     run("duplicate", async () => {
       const fresh = await duplicateCampaign(campaign.id);
@@ -1249,6 +1267,16 @@ export function Campaign({
             <OverflowMenu
               label="Campaign actions"
               items={[
+                ...(hasScheduled
+                  ? [
+                      {
+                        label: "Cancel all scheduled",
+                        icon: <X size={14} />,
+                        onSelect: () => setCancellingAll(true),
+                        danger: true,
+                      },
+                    ]
+                  : []),
                 { label: "Duplicate", icon: <Copy size={14} />, onSelect: duplicate },
                 { label: "Export results (CSV)", icon: <Download size={14} />, onSelect: exportCsv },
                 { label: "Delete", icon: <Trash2 size={14} />, onSelect: () => setConfirming(true), danger: true, divider: true },
@@ -1873,6 +1901,11 @@ export function Campaign({
                 active={showSettled}
                 onClick={() => setShowSettled(!showSettled)}
               />
+              {hasScheduled && (
+                <Button variant="ghost" type="button" onClick={() => setCancellingAll(true)}>
+                  Cancel all scheduled
+                </Button>
+              )}
             </div>
 
             <div className="followtable">
@@ -2387,6 +2420,19 @@ export function Campaign({
           message="Its queue and send history are removed. This cannot be undone."
           onConfirm={remove}
           onCancel={() => setConfirming(false)}
+        />
+      )}
+
+      {cancellingAll && (
+        <Confirm
+          title="Cancel all scheduled sends?"
+          message={`Every send still waiting on “${name.trim() || "this campaign"}” will be cancelled and the campaign paused. Emails already sent are not affected.`}
+          confirmLabel="Cancel all"
+          onConfirm={() => {
+            setCancellingAll(false);
+            cancelScheduled();
+          }}
+          onCancel={() => setCancellingAll(false)}
         />
       )}
     </div>

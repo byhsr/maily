@@ -174,6 +174,11 @@ export const exportCampaignCsv = (campaignId: string) => api<string>("export_cam
 /** Stops one lead inside one campaign; the shared step is left alone. */
 export const campaignLeadAction = (campaignId: string, leadId: string, action: "skip" | "pause") =>
   api<void>("campaign_lead_action", { campaignId, leadId, action });
+
+/** Cancels every send still waiting on a campaign, parks those leads, and pauses it. Returns
+ *  how many sends were waiting. Mail already sent is untouched. */
+export const cancelAllScheduled = (campaignId: string) =>
+  api<number>("campaign_cancel_scheduled", { campaignId });
 /** A campaign's follow-ups, every enrolment and the one that is next, with the due times as
  *  they were stored when the step before each was sent. */
 export const campaignFollowups = (campaignId: string) =>

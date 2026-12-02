@@ -2411,6 +2411,65 @@ async fn campaign_lead_action(
     .await;
     Ok(())
 }
+/// Stops every send still waiting on a campaign. Queued jobs are cancelled, every lead still
+/// waiting is parked, and the campaign is paused; mail already sent and a send already in
+/// flight are left alone. Reports how many sends were waiting.
+#[tauri::command]
+async fn campaign_cancel_scheduled(
+    state: State<'_, AppState>,
+    campaign_id: String,
+) -> Result<usize> {
+    let ws = active_workspace(&state.db).await;
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM campaigns WHERE id=? AND workspace_id=?")
+            .bind(&campaign_id)
+            .bind(&ws)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(err)?;
+    if exists.is_none() {
+        return Err("Campaign not found in this workspace".into());
+    }
+    let t = now();
+    let cancelled = sqlx::query(
+        "UPDATE campaign_leads SET state='paused',outcome='cancelled',next_due_at=NULL WHERE campaign_id=? AND state IN ('queued','failed')",
+    )
+    .bind(&campaign_id)
+    .execute(&state.db)
+    .await
+    .map_err(err)?
+    .rows_affected() as usize;
+    // A queued job would otherwise be picked up even though its lead is now parked.
+    sqlx::query("UPDATE jobs SET state='cancelled',updated_at=? WHERE state='queued' AND idempotency_key LIKE ?")
+        .bind(&t)
+        .bind(format!("{}:%", campaign_id))
+        .execute(&state.db)
+        .await
+        .map_err(err)?;
+    if cancelled > 0 {
+        sqlx::query("UPDATE campaigns SET status='paused',updated_at=? WHERE id=?")
+            .bind(&t)
+            .bind(&campaign_id)
+            .execute(&state.db)
+            .await
+            .map_err(err)?;
+        campaign_event(
+            &state.db,
+            "paused",
+            &campaign_id,
+            None,
+            None,
+            &format!(
+                "{cancelled} scheduled send{} cancelled",
+                if cancelled == 1 { "" } else { "s" }
+            ),
+            Some(json!({ "reason": "cancelled_all" })),
+        )
+        .await;
+    }
+    Ok(cancelled)
+}
+
 /// What a waiting step will go out with, in the sender's own words. A first touch wears the line
 /// this lead's variant was given, or the campaign's subject. A follow-up wears the subject
 /// written on its own step, or the one this lead's first email actually carried, with a single
@@ -10279,6 +10338,7 @@ fn main() {
             export_campaign_csv,
             message_variables,
             campaign_lead_action,
+            campaign_cancel_scheduled,
             campaign_followups,
             campaign_followup_send_now,
             campaign_activity,
